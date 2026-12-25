@@ -1,119 +1,170 @@
-# Genie by Twiggy
+# Twiggy Genie
 
-A responsive food delivery web application built with **React**, **Vite**, **TypeScript**, and **Tailwind CSS v4**. This repository contains the frontend application reading the real Twiggy Genie dataset (`data/*.json`, 120 restaurants & 3,000 dishes across 6 Indian cities) through an endpoint-shaped async API layer in `src/api/`.
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white) ![React](https://img.shields.io/badge/React-20232A?style=flat-square&logo=react&logoColor=white) ![Node.js](https://img.shields.io/badge/Node.js-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square&logo=postgresql&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-000000?style=flat-square&logo=modelcontextprotocol&logoColor=white) ![Gemini](https://img.shields.io/badge/Gemini-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)
 
----
+A food ordering platform where you describe what you want, in the built-in Genie chat or any MCP-capable assistant, and diet and allergy rules are enforced in code.
 
-## Features
+**Live app:** `<LIVE_URL>` | **MCP endpoint:** `<LIVE_URL>/mcp`
 
-- **Auth & One-time Onboarding**: Login, signup, demo shortcut, city dropdown (`Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune`), area dropdown with coordinates (`lat`/`lng`), typed address line, diet selector (`veg`, `jain`, `eggetarian`, `nonveg`), allergen toggles (`dairy`, `gluten`, `soy`, `peanut`, `tree_nut`, `egg`, `shellfish`), and default budget slider.
-- **Home & Multi-Select Filtering**: Clean search bar with a filter modal supporting multiple cuisine checkboxes, multiple restaurant checkboxes, price range (min/max), minimum rating, maximum delivery time (ETA computed from `prep_minutes` + Haversine distance), veg-only, and open-now filters. Restaurant descriptions are **never displayed**.
-- **Multi-Restaurant Cart**: Add dishes from multiple open restaurants in one cart, grouped by restaurant. Exact item total with **no delivery fee or tax**. Double confirmation is required for orders above `₹2,000`. Closed restaurants cannot be ordered from.
-- **Strict Safety Guardrails**: Unsafe dishes breaking the user's diet or containing listed allergens are never surfaced. If a profile change or reorder includes conflicting dishes, a popup lists the exact dish name and conflict reason with only **Remove items**, **Edit profile**, or **Cancel**.
-- **Streaming Chat**: Full-screen chat with collapsible history drawer, **streaming replies**, visible monospace tool-call lines, **live cart panel** beside the chat on desktop (bottom sheet on phones), and ordering blocked until an explicit `"yes"` (asked twice above `₹2,000`).
-- **Automatic Orders Timeline**: Live orders advance automatically with elapsed time (`Placed` → `Accepted` → `Preparing` → `Out for delivery` → `Delivered`) with order cancellation available prior to dispatch and safe one-click reorder.
+## Contents
+[Problem](#-problem) | [Solution](#solution) | [Features](#-features) | [Architecture](#️-architecture) | [Getting started](#-getting-started) | [MCP tools](#mcp-tools) | [Safety](#️-safety-and-edge-cases) | [Status](#status-tests-and-evals) | [Documentation](#documentation)
 
----
+## 🎯 Problem
+Food apps are opening to AI assistants, so people can order by asking: "Something spicy under ₹300 in 30 minutes, no peanuts, I am vegetarian." That sentence carries five constraints. An assistant that misses one can suggest unsafe food, overspend or order without permission. Restaurant text can also contain instructions meant to manipulate the model.
 
-## Running Locally
+## Solution
+Twiggy Genie has three parts that share one set of rules:
 
+| Part | Role |
+|---|---|
+| Commerce API | Restaurants, menus, carts, orders and status simulation |
+| MCP server | Exposes those actions to external assistants, per user |
+| Genie | Web agent that orders through the same MCP tools |
+
+The model decides what to search for; **server code decides what is allowed**.
+
+## ✨ Features
+| Area | What you get |
+|---|---|
+| Account and onboarding | Signup, login, one-time setup: city, area, address, diet, seven allergens, budget |
+| Discovery | 120 restaurants and 3,000 dishes in Bengaluru, Mumbai, Delhi, Hyderabad, Chennai and Pune |
+| Filters | Multiple cuisines and restaurants, price range, rating, delivery time, veg only, open now |
+| Cart | Several restaurants in one cart, exact item total, no fees or tax, double confirmation above ₹2,000 |
+| Safety | Conflicts name the dish and reason, with Remove, Edit profile or Cancel; safety history in Profile |
+| Orders | Status advances automatically, cancel early, safe one-click reorder |
+| Genie | Streaming chat, chat history, tool trace, live cart panel (bottom sheet on phones), Hinglish |
+| Memory | Past orders and "my usual" |
+
+## 🏗️ Architecture
+```mermaid
+flowchart LR
+  U[User] --> A[Genie: one Gemini tool loop]
+  A --> M[MCP tools]
+  X[Claude / Cursor] --> M
+  M --> S[Services and guardrails]
+  S --> D[(PostgreSQL)]
+```
+| Part | Design |
+|---|---|
+| Planning | No separate planner; at most 8 tool calls per message |
+| Short-term memory | Recent messages, cart, last results, last order |
+| Long-term memory | Profile and order history |
+| Ask or act | Acts on any dish, cuisine or constraint; asks one question when there is none or a reference is unclear |
+| Confirmation | The model never receives `place_order`; the server calls it after a clear yes |
+
+Data model, endpoints and trade-offs are in [ARCHITECTURE.md](ARCHITECTURE.md). Tool inputs, errors and agent rules are in [AGENT.md](AGENT.md).
+
+### How delivery and status work
+ETA = preparation time + travel time at 20 km/h. Status moves through Placed, Accepted, Preparing, Out for delivery and Delivered, computed from the order time. It is a simulation, not rider tracking.
+
+### Stack
+TypeScript, React, Vite, Express, PostgreSQL, MCP TypeScript SDK v2, Vercel AI SDK, Gemini, zod, Vitest.
+
+## 🚀 Getting started
 ```bash
 npm install
-npm run dev       # Start dev server on http://localhost:3000
-npm run lint      # Type check (tsc --noEmit)
-npm run build     # Production build to dist/
-npm run preview   # Preview production build
+cp .env.example .env
+npm run dev       # http://localhost:3000
+npm test          # tests
+npm run lint      # type check
+npm run build     # production build
 ```
+| Variable | Purpose |
+|---|---|
+| DATABASE_URL | Postgres; local runs fall back to embedded PGlite |
+| TEST_DATABASE_URL | Optional separate test database |
+| GEMINI_API_KEY, GEMINI_MODEL | Genie model |
 
----
+### Try it
+Web test login: `<EMAIL>` / `<PASSWORD>`
 
-## API Layer Mapping (`src/api/`)
+```bash
+curl -X POST <LIVE_URL>/api/eval/token -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+```
+Run `npx @modelcontextprotocol/inspector`, choose Streamable HTTP, enter `<LIVE_URL>/mcp` and add `Authorization: Bearer <token>`.
 
-All UI components fetch data exclusively through async functions in `src/api/`, structured to swap directly to HTTP endpoints later:
-
-| Module | Function(s) | Future Endpoint |
-| --- | --- | --- |
-| `src/api/authApi.ts` | `signup`, `login`, `getMe`, `updateMe`, `logout` | `/api/auth/signup`, `/api/auth/login`, `/api/me` |
-| `src/api/catalogApi.ts` | `listRestaurants`, `getRestaurantMenu`, `searchDishes`, `getDishById` | `/api/restaurants`, `/api/restaurants/:id/menu`, `/api/dishes` |
-| `src/api/cartApi.ts` | `getCart`, `addCartItem`, `updateCartItemQuantity`, `removeCartItems`, `clearCart`, `checkItemsSafety` | `/api/cart`, `/api/cart/items` |
-| `src/api/ordersApi.ts` | `previewOrder`, `listOrders`, `getOrder`, `createOrdersFromCart`, `cancelOrder` | `/api/orders/preview`, `/api/orders`, `/api/orders/:id`, `/api/orders/:id/cancel` |
-| `src/api/chatApi.ts` | `streamChat`, `listChats`, `createChat`, `getChat`, `deleteChat`, `saveChatMessages` | `/api/chat`, `/api/chats` |
-
----
-
-## Current Folder Structure (Frontend)
-
+## Project structure
 ```text
-twiggy-genie/
-├── index.html
-├── package.json
-├── vite.config.ts
-├── tsconfig.json
-├── .env.example
-├── metadata.json
-├── README.md
-├── public/
-├── data/                          # Read-only dataset (untouched)
-│   ├── restaurants.json           # 120 restaurants across 6 cities (R001–R120)
-│   ├── dishes.json                # 3,000 dishes, 25 per restaurant (D0001–D3000)
-│   ├── intents.json               # 40 evaluation intents
-│   ├── assets/                    # Food photography mapped to dataset dishes
-│   └── README.md
-├── shared/
-│   └── types.ts                   # Shared TypeScript types (frontend + future backend)
-└── src/                           # Frontend application
-    ├── main.tsx
-    ├── App.tsx
-    ├── index.css
-    ├── api/                       # Endpoint-shaped async data & guardrail layer
-    │   ├── index.ts
-    │   ├── dataStore.ts           # Loads data/*.json & strips restaurant descriptions
-    │   ├── geo.ts                 # 6-city areas (lat/lng) & Haversine ETA
-    │   ├── guardrails.ts          # Diet/allergen conflict checks & status progression
-    │   ├── authApi.ts
-    │   ├── catalogApi.ts
-    │   ├── cartApi.ts
-    │   ├── ordersApi.ts
-    │   └── chatApi.ts
-    └── components/
-        ├── layout/
-        │   ├── NavShell.tsx
-        │   └── DishImage.tsx
-        ├── auth/
-        │   └── AuthOnboarding.tsx
-        ├── menu/
-        │   ├── HomeView.tsx
-        │   ├── DishCard.tsx
-        │   └── FilterModal.tsx
-        ├── cart/
-        │   ├── CartDrawer.tsx
-        │   └── CartPanelContent.tsx
-        ├── chat/
-        │   └── ChatView.tsx
-        ├── orders/
-        │   └── OrdersView.tsx
-        └── profile/
-            ├── ProfileView.tsx
-            └── SafetyConflictModal.tsx
+├── data/          dataset (restaurants, dishes, intents) and food images
+├── shared/        types used by frontend and backend
+├── src/           React frontend
+│   ├── api/       every call to the backend
+│   └── components/  layout, auth, menu, cart, chat, orders, profile
+├── server/
+│   ├── routes/    HTTP endpoints
+│   ├── services/  search, cart, orders, ETA, guardrails
+│   ├── mcp/       MCP tools
+│   ├── agent/     Genie (in progress)
+│   └── db/        schema and seed
+├── tests/
+└── evals/
 ```
 
----
+| Frontend module | Endpoints |
+|---|---|
+| `authApi` | `/api/auth/*`, `/api/me` |
+| `catalogApi` | `/api/restaurants`, `/api/restaurants/:id/menu`, `/api/dishes` |
+| `cartApi` | `/api/cart`, `/api/cart/items` |
+| `ordersApi` | `/api/orders`, `/api/orders/preview` |
+| `chatApi` | `/api/chat`, `/api/chats` |
 
-## Planned Full-Stack Target Structure (Future Backend)
+## MCP tools
+| Tool | Purpose |
+|---|---|
+| `search_restaurants` | Search by cuisine, price, rating, spice and ETA |
+| `get_menu` | Safe dishes of a restaurant |
+| `add_to_cart` | Add, change quantity or remove |
+| `view_cart` | Items, total and blocked items |
+| `preview_order` | Summary and confirmation id |
+| `place_order` | Place with a valid confirmation id |
+| `track_order` | Status and ETA |
+| `cancel_order` | Cancel before preparation |
+| `list_orders` | Past orders |
+| `get_usual` | Most repeated safe dishes |
 
-Not yet created in this frontend-only build:
+## 🛡️ Safety and edge cases
+| Case | Behaviour |
+|---|---|
+| Allergen or diet conflict | Not added; safe alternatives offered |
+| Allergy added with dish in cart | Checkout blocked until removed or undone |
+| Vague request | One clarifying question |
+| Expired, reused or changed-cart confirmation | Rejected |
+| Double click or repeated "yes" | One order only |
+| Total above ₹2,000 | Second confirmation |
+| Closed restaurant or other city | Rejected |
+| Instructions in restaurant text | Never shown to the model |
+| Another user's order | Not found |
+| Model limit or tool failure | Clear error; no false success |
 
-```text
-├── ARCHITECTURE.md
-├── server/                    # BACKEND (Node + TypeScript)
-│   ├── index.ts               # starts API, /mcp and serves the frontend
-│   ├── config.ts
-│   ├── routes/                # HTTP endpoints matching src/api/
-│   ├── services/              # search, cart, orders, ETA, guardrails
-│   ├── mcp/                   # the 8 MCP tools
-│   ├── agent/                 # Genie loop and prompt
-│   └── db/                    # schema, seed, queries
-├── evals/
-│   └── run.ts
-└── tests/
-```
+## Status, tests and evals
+| Item | Status |
+|---|---|
+| Auth and Commerce API | Built; tests passed on embedded database |
+| MCP server | Built; external client check pending |
+| Genie agent, streaming, tracking | Pending verification |
+| Evals | Not run |
+
+`npm test` runs the tests.
+
+| Eval metric | Result |
+|---|---|
+| Task success / violations | TBD |
+| Average tool calls / latency / cost | TBD |
+
+**One eval failure and fix:** TBD
+
+## Limitations
+- With external MCP clients, the server proves a preview happened, not that a person said yes.
+- Allergen data is only as accurate as the restaurant listing.
+- Ordering for someone with different restrictions is not supported.
+
+## Documentation
+| Document | Contents |
+|---|---|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System design, data model, endpoints, trade-offs |
+| [AGENT.md](AGENT.md) | Tool contracts, agent behaviour, guardrails |
+| [TESTS.md](TESTS.md) | Test cases and results |
+
+## AI usage
+Google AI Studio (Gemini) generated the application code. Claude helped with planning, documentation and an early prototype.
