@@ -1,21 +1,25 @@
-import React, { useMemo, useState } from 'react';
-import { Check, LogOut, MapPin } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, LogOut } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
-  Allergen,
-  BENGALURU_AREAS,
+  CITIES,
   DIET_OPTIONS,
-  DISHES,
-  DietType,
-  UserProfile,
+  type Allergen,
+  type CityName,
+  type DietType,
+  type UserProfile,
+} from '../../../shared/types';
+import {
   formatRupees,
-  isDishSafeForUser,
-} from '../data/bengaluruData';
+  getAreasForCity,
+  getDefaultArea,
+  searchDishes,
+} from '../../api';
 
 interface ProfileViewProps {
   user: UserProfile;
-  onSaveProfile: (updated: UserProfile) => void;
-  onSignOut: () => void;
+  onSaveProfile: (updated: UserProfile) => Promise<void>;
+  onSignOut: () => Promise<void>;
 }
 
 export function ProfileView({
@@ -24,37 +28,79 @@ export function ProfileView({
   onSignOut,
 }: ProfileViewProps) {
   const [name, setName] = useState(user.name);
-  const [address, setAddress] = useState(user.address);
-  const [city, setCity] = useState(user.city);
+  const [city, setCity] = useState<CityName>(user.city);
+  const [areaId, setAreaId] = useState(user.areaId);
+  const [addressLine, setAddressLine] = useState(user.addressLine);
   const [diet, setDiet] = useState<DietType>(user.diet);
-  const [allergies, setAllergies] = useState<Allergen[]>(user.allergies);
+  const [allergens, setAllergens] = useState<Allergen[]>(user.allergens);
   const [defaultBudget, setDefaultBudget] = useState(user.defaultBudget);
+  const [safeCount, setSafeCount] = useState<number | null>(null);
+  const [totalInCity, setTotalInCity] = useState<number | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  const safeDishCount = useMemo(
-    () =>
-      DISHES.filter((dish) => isDishSafeForUser(dish, diet, allergies)).length,
-    [diet, allergies],
-  );
+  const cityAreas = getAreasForCity(city);
+  const selectedArea =
+    cityAreas.find((a) => a.id === areaId) ?? getDefaultArea(city);
 
-  const toggleAllergy = (allergen: Allergen) => {
+  // Sync local form if user prop updates externally
+  useEffect(() => {
+    setName(user.name);
+    setCity(user.city);
+    setAreaId(user.areaId);
+    setAddressLine(user.addressLine);
+    setDiet(user.diet);
+    setAllergens(user.allergens);
+    setDefaultBudget(user.defaultBudget);
+  }, [user]);
+
+  // Compute live safe-dish count through src/api/
+  useEffect(() => {
+    let active = true;
+    searchDishes({
+      city,
+      userLat: selectedArea.lat,
+      userLng: selectedArea.lng,
+      diet,
+      allergens,
+      limit: 1,
+    }).then((res) => {
+      if (!active) return;
+      setSafeCount(res.totalSafeCount);
+      setTotalInCity(res.totalSafeCount + res.hiddenBySafetyCount);
+    });
+    return () => {
+      active = false;
+    };
+  }, [city, selectedArea.lat, selectedArea.lng, diet, allergens]);
+
+  const handleCityChange = (nextCity: CityName) => {
     setSavedNotice(false);
-    setAllergies((prev) =>
+    setCity(nextCity);
+    setAreaId(getDefaultArea(nextCity).id);
+  };
+
+  const toggleAllergen = (allergen: Allergen) => {
+    setSavedNotice(false);
+    setAllergens((prev) =>
       prev.includes(allergen)
         ? prev.filter((item) => item !== allergen)
         : [...prev, allergen],
     );
   };
 
-  const handleSubmit = (event: React.FormEvent) => {
+  const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    onSaveProfile({
+    await onSaveProfile({
       ...user,
       name: name.trim() || user.name,
-      address: address.trim() || user.address,
-      city: city.trim() || user.city,
+      city,
+      areaId: selectedArea.id,
+      areaName: selectedArea.name,
+      lat: selectedArea.lat,
+      lng: selectedArea.lng,
+      addressLine: addressLine.trim(),
       diet,
-      allergies,
+      allergens,
       defaultBudget,
     });
     setSavedNotice(true);
@@ -68,15 +114,17 @@ export function ProfileView({
           <h1 className="font-display text-3xl sm:text-[2.25rem] font-semibold tracking-tight text-[#1a1816]">
             Profile
           </h1>
-          <p className="mt-1.5 text-sm text-[#66605a]">
-            {user.email} · {safeDishCount} of {DISHES.length} Bengaluru dishes
-            match your settings
+          <p className="mt-1.5 text-sm text-[#66605a] tabular-nums">
+            {user.email}
+            {safeCount !== null && totalInCity !== null
+              ? ` · ${safeCount} of ${totalInCity} dishes in ${city} match your rules`
+              : ''}
           </p>
         </div>
 
         <button
           type="button"
-          onClick={onSignOut}
+          onClick={() => void onSignOut()}
           className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-[#f2eee9] text-[#66605a] hover:text-[#1a1816] text-sm font-semibold inline-flex items-center gap-2 soft-card-shadow transition-colors self-start sm:self-auto whitespace-nowrap"
         >
           <LogOut className="h-4 w-4" />
@@ -86,9 +134,8 @@ export function ProfileView({
 
       <form
         onSubmit={handleSubmit}
-        className="mt-7 bg-white rounded-3xl p-6 sm:p-9 soft-card-shadow space-y-7"
+        className="mt-7 bg-white rounded-3xl p-6 sm:p-9 soft-card-shadow space-y-6"
       >
-        {/* Name */}
         <div>
           <label
             htmlFor="profile-name"
@@ -108,31 +155,9 @@ export function ProfileView({
           />
         </div>
 
-        {/* Address & City */}
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <div className="sm:col-span-2">
-              <label
-                htmlFor="profile-address"
-                className="block text-xs font-semibold text-[#1a1816] mb-1.5"
-              >
-                Delivery address
-              </label>
-              <div className="relative">
-                <MapPin className="h-4 w-4 text-[#8c847c] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="profile-address"
-                  type="text"
-                  value={address}
-                  onChange={(e) => {
-                    setSavedNotice(false);
-                    setAddress(e.target.value);
-                  }}
-                  className="w-full h-11 pl-10 pr-4 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
-                />
-              </div>
-            </div>
-
+        {/* City & Area dropdowns */}
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label
                 htmlFor="profile-city"
@@ -140,39 +165,69 @@ export function ProfileView({
               >
                 City
               </label>
-              <input
+              <select
                 id="profile-city"
-                type="text"
                 value={city}
+                onChange={(e) => handleCityChange(e.target.value as CityName)}
+                className="w-full h-11 px-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
+              >
+                {CITIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="profile-area"
+                className="block text-xs font-semibold text-[#1a1816] mb-1.5"
+              >
+                Area
+              </label>
+              <select
+                id="profile-area"
+                value={selectedArea.id}
                 onChange={(e) => {
                   setSavedNotice(false);
-                  setCity(e.target.value);
+                  setAreaId(e.target.value);
                 }}
-                className="w-full h-11 px-4 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
-              />
+                className="w-full h-11 px-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
+              >
+                {cityAreas.map((area) => (
+                  <option key={area.id} value={area.id}>
+                    {area.name}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {BENGALURU_AREAS.map((area) => (
-              <button
-                key={area}
-                type="button"
-                onClick={() => {
-                  setSavedNotice(false);
-                  setAddress(area);
-                  setCity('Bengaluru');
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                  address === area
-                    ? 'bg-[#fdf1ef] text-[#e2372a]'
-                    : 'bg-[#f8f6f3] text-[#66605a] hover:text-[#1a1816]'
-                }`}
-              >
-                {area}
-              </button>
-            ))}
-          </div>
+          <p className="text-[11px] text-[#8c847c] tabular-nums">
+            Coordinates: {selectedArea.lat.toFixed(4)}, {selectedArea.lng.toFixed(4)}
+          </p>
+        </div>
+
+        {/* Typed address line */}
+        <div>
+          <label
+            htmlFor="profile-address"
+            className="block text-xs font-semibold text-[#1a1816] mb-1.5"
+          >
+            Address line
+          </label>
+          <input
+            id="profile-address"
+            type="text"
+            value={addressLine}
+            onChange={(e) => {
+              setSavedNotice(false);
+              setAddressLine(e.target.value);
+            }}
+            placeholder="Flat / floor, building, street"
+            className="w-full h-11 px-4 rounded-xl bg-[#f8f6f3] text-[#1a1816] placeholder-[#8c847c] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
+          />
         </div>
 
         {/* Diet Preference */}
@@ -214,26 +269,26 @@ export function ProfileView({
           </div>
         </div>
 
-        {/* Allergies */}
+        {/* Allergens */}
         <div>
           <div className="flex items-center justify-between mb-2.5">
             <span className="text-xs font-semibold text-[#1a1816]">
-              Listed allergies
+              Allergens
             </span>
             <span className="text-xs text-[#8c847c]">
-              {allergies.length === 0
+              {allergens.length === 0
                 ? 'None excluded'
-                : `Strictly hiding ${allergies.join(', ')}`}
+                : `Excluding ${allergens.join(', ')}`}
             </span>
           </div>
           <div className="flex flex-wrap gap-2">
             {ALLERGEN_OPTIONS.map((option) => {
-              const selected = allergies.includes(option.value);
+              const selected = allergens.includes(option.value);
               return (
                 <button
                   key={option.value}
                   type="button"
-                  onClick={() => toggleAllergy(option.value)}
+                  onClick={() => toggleAllergen(option.value)}
                   className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap ${
                     selected
                       ? 'bg-[#e2372a] border-[#e2372a] text-white'
@@ -247,7 +302,7 @@ export function ProfileView({
           </div>
         </div>
 
-        {/* Default Budget */}
+        {/* Budget Slider */}
         <div>
           <div className="flex items-center justify-between mb-2">
             <label
@@ -280,13 +335,12 @@ export function ProfileView({
           </div>
         </div>
 
-        {/* Save row */}
         <div className="pt-5 border-t border-[#f2eee9] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="text-sm min-h-[20px]">
             {savedNotice && (
               <span className="inline-flex items-center gap-1.5 text-[#1f7a4c] font-semibold">
                 <Check className="h-4 w-4" />
-                Preferences saved and menu updated.
+                Preferences saved.
               </span>
             )}
           </div>

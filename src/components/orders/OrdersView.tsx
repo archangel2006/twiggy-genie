@@ -1,31 +1,30 @@
-import {
-  CheckCircle2,
-  ChevronRight,
-  Clock,
-  MapPin,
-  RotateCcw,
-} from 'lucide-react';
-import {
-  ORDER_STEPS,
-  OrderRecord,
-  formatRupees,
-} from '../data/bengaluruData';
+import { CheckCircle2, Clock, MapPin, RotateCcw, XCircle } from 'lucide-react';
+import { ORDER_STEPS, type OrderRecord } from '../../../shared/types';
+import { formatRupees } from '../../api';
 
 interface OrdersViewProps {
   orders: OrderRecord[];
-  onAdvanceOrderStatus: (orderId: string) => void;
-  onReorder: (order: OrderRecord) => void;
+  onCancelOrder: (orderId: string) => Promise<void>;
+  onReorder: (order: OrderRecord) => Promise<void>;
   onBrowseMenu: () => void;
 }
 
+/**
+ * Orders view with automatic time-based status progression (no manual advance button):
+ * Placed -> Accepted -> Preparing -> Out for delivery -> Delivered
+ */
 export function OrdersView({
   orders,
-  onAdvanceOrderStatus,
+  onCancelOrder,
   onReorder,
   onBrowseMenu,
 }: OrdersViewProps) {
-  const liveOrders = orders.filter((order) => order.status !== 'Delivered');
-  const pastOrders = orders.filter((order) => order.status === 'Delivered');
+  const liveOrders = orders.filter(
+    (order) => order.status !== 'Delivered' && order.status !== 'Cancelled',
+  );
+  const pastOrders = orders.filter(
+    (order) => order.status === 'Delivered' || order.status === 'Cancelled',
+  );
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 md:pt-10 md:pb-16 space-y-10">
@@ -34,7 +33,7 @@ export function OrdersView({
           Orders
         </h1>
         <p className="mt-1.5 text-sm text-[#66605a]">
-          Track active deliveries across Bengaluru and revisit past meals.
+          Live order statuses advance automatically over time.
         </p>
       </header>
 
@@ -58,7 +57,7 @@ export function OrdersView({
               No active orders right now.
             </p>
             <p className="mt-1 text-xs text-[#66605a]">
-              Place an order from Home or Chat to follow it step by step.
+              Place an order from Home or Chat to follow its automatic progress.
             </p>
             <button
               type="button"
@@ -71,7 +70,14 @@ export function OrdersView({
         ) : (
           <div className="space-y-5">
             {liveOrders.map((order) => {
-              const stepIdx = ORDER_STEPS.indexOf(order.status);
+              const stepIdx = ORDER_STEPS.indexOf(
+                order.status as (typeof ORDER_STEPS)[number],
+              );
+              const canCancel =
+                order.status === 'Placed' ||
+                order.status === 'Accepted' ||
+                order.status === 'Preparing';
+
               return (
                 <article
                   key={order.id}
@@ -84,7 +90,7 @@ export function OrdersView({
                           {order.id}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span>{order.placedAt}</span>
+                        <span>{order.placedAtLabel}</span>
                       </div>
                       <h3 className="mt-1.5 font-display text-xl font-semibold text-[#1a1816]">
                         {order.restaurantName}
@@ -106,7 +112,7 @@ export function OrdersView({
                     </div>
                   </div>
 
-                  {/* 5-step Live Status Progress */}
+                  {/* 5-step Automatic Live Progress */}
                   <div className="mt-6">
                     <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
                       {ORDER_STEPS.map((step, idx) => {
@@ -115,7 +121,7 @@ export function OrdersView({
                         return (
                           <div key={step} className="flex flex-col items-center">
                             <div
-                              className={`w-full h-1.5 rounded-full transition-colors ${
+                              className={`w-full h-1.5 rounded-full transition-colors duration-300 ${
                                 completed ? 'bg-[#e2372a]' : 'bg-[#f2eee9]'
                               }`}
                             />
@@ -136,7 +142,6 @@ export function OrdersView({
                     </div>
                   </div>
 
-                  {/* Item summary & total */}
                   <div className="mt-6 pt-5 border-t border-[#f2eee9] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                     <div className="space-y-1 text-sm text-[#66605a]">
                       {order.items.map((item) => (
@@ -153,18 +158,15 @@ export function OrdersView({
                       <span className="text-lg font-bold text-[#1a1816] tabular-nums">
                         {formatRupees(order.total)}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onAdvanceOrderStatus(order.id)}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-[#f8f6f3] hover:bg-[#f2eee9] text-[#1a1816] text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
-                      >
-                        <span>
-                          {stepIdx < ORDER_STEPS.length - 2
-                            ? `Mark ${ORDER_STEPS[stepIdx + 1]}`
-                            : 'Mark Delivered'}
-                        </span>
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
+                      {canCancel && (
+                        <button
+                          type="button"
+                          onClick={() => void onCancelOrder(order.id)}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#f8f6f3] hover:bg-[#fdf1ef] text-[#66605a] hover:text-[#e2372a] text-xs font-semibold transition-colors whitespace-nowrap"
+                        >
+                          Cancel order
+                        </button>
+                      )}
                     </div>
                   </div>
                 </article>
@@ -184,7 +186,7 @@ export function OrdersView({
             Past orders
           </h2>
           <span className="text-xs text-[#66605a] tabular-nums">
-            {pastOrders.length} completed
+            {pastOrders.length} total
           </span>
         </div>
 
@@ -200,12 +202,19 @@ export function OrdersView({
                     {order.id}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{order.placedAt}</span>
+                  <span>{order.placedAtLabel}</span>
                   <span aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 text-[#1a1816] font-medium">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[#1f7a4c]" />
-                    Delivered
-                  </span>
+                  {order.status === 'Cancelled' ? (
+                    <span className="inline-flex items-center gap-1 text-[#e2372a] font-medium">
+                      <XCircle className="h-3.5 w-3.5" />
+                      Cancelled
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[#1a1816] font-medium">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-[#1f7a4c]" />
+                      Delivered
+                    </span>
+                  )}
                 </div>
                 <h3 className="mt-1.5 font-display text-lg font-semibold text-[#1a1816]">
                   {order.restaurantName}
@@ -223,7 +232,7 @@ export function OrdersView({
                 </span>
                 <button
                   type="button"
-                  onClick={() => onReorder(order)}
+                  onClick={() => void onReorder(order)}
                   className="min-h-[40px] px-4 rounded-xl bg-[#fdf1ef] hover:bg-[#fae2de] text-[#e2372a] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />

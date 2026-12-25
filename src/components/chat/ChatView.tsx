@@ -1,0 +1,718 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Flame,
+  Minus,
+  PanelLeft,
+  Plus,
+  Send,
+  ShoppingBag,
+  SquarePen,
+  Star,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  CartSummary,
+  ChatMessage,
+  ChatOrderConfirmState,
+  ChatThread,
+  Dish,
+  UserProfile,
+} from '../../../shared/types';
+import {
+  formatDietLabel,
+  formatRupees,
+  formatVegTag,
+  getDishById,
+  saveChatMessages,
+  streamChat,
+} from '../../api';
+import { CartPanelContent } from '../cart/CartPanelContent';
+import { DishImage } from '../layout/DishImage';
+
+interface ChatViewProps {
+  user: UserProfile;
+  cart: CartSummary;
+  onAddDish: (dish: Dish) => Promise<void>;
+  onUpdateQty: (dishId: string, delta: number) => Promise<void>;
+  onClearCart: () => Promise<void>;
+  onPlaceOrder: () => Promise<void>;
+  onRefreshCart: () => Promise<void>;
+  onRefreshOrders: () => Promise<void>;
+  threads: ChatThread[];
+  activeThreadId: string;
+  onSelectThread: (id: string) => void;
+  onNewThread: () => Promise<void>;
+  onDeleteThread: (id: string) => Promise<void>;
+  onThreadsChange: (threads: ChatThread[]) => void;
+}
+
+const STARTER_QUESTIONS = [
+  'Find spicy under ₹350',
+  'Quick under 30 min',
+  'Build a feast above ₹2,000',
+  'Which kitchens are open?',
+];
+
+function nowLabel(): string {
+  return new Date().toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function ChatView({
+  user,
+  cart,
+  onAddDish,
+  onUpdateQty,
+  onClearCart,
+  onPlaceOrder,
+  onRefreshCart,
+  onRefreshOrders,
+  threads,
+  activeThreadId,
+  onSelectThread,
+  onNewThread,
+  onDeleteThread,
+  onThreadsChange,
+}: ChatViewProps) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileCartOpen, setMobileCartOpen] = useState(false);
+  const [input, setInput] = useState('');
+  const [streaming, setStreaming] = useState(false);
+  const [orderConfirm, setOrderConfirm] = useState<ChatOrderConfirmState>('none');
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [dishCache, setDishCache] = useState<Record<string, Dish>>({});
+  const [suggestedReplies, setSuggestedReplies] = useState<string[]>([
+    'Show top dishes',
+    'Check my cart',
+    'Order now',
+  ]);
+
+  const scrollEndRef = useRef<HTMLDivElement>(null);
+  const activeThread =
+    threads.find((thread) => thread.id === activeThreadId) ?? threads[0];
+
+  // Hydrate any dishIds referenced in chat history through src/api/
+  useEffect(() => {
+    const ids = new Set<string>();
+    for (const msg of activeThread?.messages ?? []) {
+      for (const id of msg.dishIds ?? []) {
+        if (!dishCache[id]) ids.add(id);
+      }
+    }
+    if (ids.size === 0) return;
+
+    let cancelled = false;
+    Promise.all(
+      Array.from(ids).map((id) => getDishById(id, user.lat, user.lng)),
+    ).then((results) => {
+      if (cancelled) return;
+      const additions: Record<string, Dish> = {};
+      for (const d of results) {
+        if (d) additions[d.id] = d;
+      }
+      if (Object.keys(additions).length > 0) {
+        setDishCache((prev) => ({ ...prev, ...additions }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThread?.messages, dishCache, user.lat, user.lng]);
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeThread?.messages.length, streaming]);
+
+  useEffect(() => {
+    if (cart.itemCount === 0 && orderConfirm !== 'none') {
+      setOrderConfirm('none');
+    }
+  }, [cart.itemCount, orderConfirm]);
+
+  const toggleToolDetail = (id: string) => {
+    setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleSend = async (rawText?: string) => {
+    const content = (rawText ?? input).trim();
+    if (!content || streaming || !activeThread) return;
+
+    setInput('');
+    setStreaming(true);
+
+    const isFirstMessage = activeThread.messages.length === 0;
+    const userMsg: ChatMessage = {
+      id: `msg-u-${Date.now()}`,
+      role: 'user',
+      text: content,
+      timestamp: nowLabel(),
+    };
+    const assistantMsgId = `msg-a-${Date.now() + 1}`;
+    const placeholderAssistant: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      text: '',
+      toolCalls: [],
+      dishIds: [],
+      showCartPreview: false,
+      timestamp: nowLabel(),
+      isStreaming: true,
+    };
+
+    let workingMessages: ChatMessage[] = [
+      ...activeThread.messages,
+      userMsg,
+      placeholderAssistant,
+    ];
+
+    const pushWorking = (nextTitle?: string) => {
+      const updated = threads.map((t) =>
+        t.id === activeThread.id
+          ? {
+              ...t,
+              title: nextTitle ?? t.title,
+              updatedAt: 'Just now',
+              messages: workingMessages,
+            }
+          : t,
+      );
+      onThreadsChange(updated);
+    };
+
+    pushWorking();
+
+    try {
+      const stream = streamChat({
+        threadId: activeThread.id,
+        message: content,
+        user,
+        orderConfirm,
+        isFirstMessage,
+      });
+
+      for await (const event of stream) {
+        if (event.type === 'tool') {
+          workingMessages = workingMessages.map((m) =>
+            m.id === assistantMsgId
+              ? { ...m, toolCalls: [...(m.toolCalls ?? []), event.toolCall] }
+              : m,
+          );
+          pushWorking();
+        } else if (event.type === 'delta') {
+          workingMessages = workingMessages.map((m) =>
+            m.id === assistantMsgId
+              ? { ...m, text: m.text + event.text }
+              : m,
+          );
+          pushWorking();
+        } else if (event.type === 'done') {
+          workingMessages = workingMessages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  dishIds: event.dishIds,
+                  showCartPreview: event.showCartPreview,
+                  isStreaming: false,
+                }
+              : m,
+          );
+          setOrderConfirm(event.nextOrderConfirm);
+          setSuggestedReplies(event.suggestedReplies);
+          const persisted = await saveChatMessages(
+            activeThread.id,
+            workingMessages,
+            event.threadTitle,
+          );
+          onThreadsChange(persisted);
+
+          if (event.cartChanged) {
+            await onRefreshCart();
+          }
+          if (event.orderPlacedIds && event.orderPlacedIds.length > 0) {
+            await onRefreshOrders();
+          }
+        }
+      }
+    } finally {
+      setStreaming(false);
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void handleSend();
+    }
+  };
+
+  return (
+    <div className="relative flex w-full h-full bg-white overflow-hidden">
+      {/* Main Full-Width Chat Column */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* Slim Chat Header */}
+        <div className="h-12 px-3 sm:px-5 border-b border-[#e8e2da] flex items-center justify-between gap-3 shrink-0 bg-white">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open chat history"
+              title="Chat history"
+              className="h-9 w-9 rounded-lg flex items-center justify-center text-[#1a1816] hover:bg-[#f8f6f3] transition-colors shrink-0"
+            >
+              <PanelLeft className="h-5 w-5" strokeWidth={1.75} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void onNewThread();
+                setOrderConfirm('none');
+              }}
+              aria-label="New chat"
+              title="New chat"
+              className="h-9 w-9 rounded-lg flex items-center justify-center text-[#66605a] hover:bg-[#f8f6f3] hover:text-[#1a1816] transition-colors shrink-0"
+            >
+              <SquarePen className="h-[18px] w-[18px]" strokeWidth={1.75} />
+            </button>
+
+            <span className="ml-1 font-display text-[17px] font-semibold text-[#1a1816] truncate">
+              {activeThread && activeThread.messages.length > 0
+                ? activeThread.title
+                : 'Genie assistant'}
+            </span>
+          </div>
+
+          {/* Mobile cart bottom-sheet trigger */}
+          <button
+            type="button"
+            onClick={() => setMobileCartOpen(true)}
+            className="lg:hidden h-8 px-3 rounded-lg bg-[#fdf1ef] hover:bg-[#fae2de] text-[#e2372a] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums"
+          >
+            <ShoppingBag className="h-3.5 w-3.5" />
+            <span>
+              {cart.itemCount} · {formatRupees(cart.total)}
+            </span>
+          </button>
+        </div>
+
+        {/* Scrollable Conversation Area */}
+        <div className="flex-1 min-h-0 overflow-y-auto bg-[#fcfbf9]">
+          <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5">
+            {!activeThread || activeThread.messages.length === 0 ? (
+              <div className="py-4 sm:py-10 text-center">
+                <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#1a1816] [text-wrap:balance]">
+                  What can I order for you?
+                </h1>
+                <p className="mt-2 text-xs sm:text-sm text-[#66605a]">
+                  {formatDietLabel(user.diet)} filter in {user.city}
+                  {user.allergens.length > 0
+                    ? ` · Excluding ${user.allergens.join(', ')}`
+                    : ''}{' '}
+                  · Explicit &ldquo;yes&rdquo; to place orders
+                </p>
+
+                <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left">
+                  {STARTER_QUESTIONS.map((question) => (
+                    <button
+                      key={question}
+                      type="button"
+                      onClick={() => void handleSend(question)}
+                      className="p-3.5 rounded-2xl bg-white hover:bg-[#fdf1ef] hover:text-[#e2372a] text-sm font-medium text-[#1a1816] border border-[#e8e2da] hover:border-[#f5c7c2] transition-colors flex items-center justify-between gap-3"
+                    >
+                      <span>{question}</span>
+                      <ChevronRight className="h-4 w-4 text-[#8c847c] shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              activeThread.messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${
+                    msg.role === 'user' ? 'items-end' : 'items-start'
+                  }`}
+                >
+                  {/* Visible tool-call lines */}
+                  {msg.toolCalls && msg.toolCalls.length > 0 && (
+                    <div className="mb-1.5 w-full space-y-1">
+                      {msg.toolCalls.map((tc) => {
+                        const open = expandedTools[tc.id];
+                        return (
+                          <button
+                            key={tc.id}
+                            type="button"
+                            onClick={() => toggleToolDetail(tc.id)}
+                            className="w-full text-left px-3 py-1.5 rounded-lg bg-white border border-[#e8e2da] hover:bg-[#f8f6f3] font-mono text-[11px] text-[#66605a] flex items-center justify-between gap-2 transition-colors"
+                          >
+                            <span className="inline-flex items-center gap-1.5 truncate">
+                              <Terminal className="h-3 w-3 text-[#8c847c] shrink-0" />
+                              <span className="truncate">{tc.call}</span>
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[#1a1816] font-medium shrink-0">
+                              <span>
+                                → {open ? tc.result : tc.result.split('·')[0].trim()}
+                              </span>
+                              <ChevronDown
+                                className={`h-3 w-3 text-[#8c847c] transition-transform ${
+                                  open ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Message bubble with streaming cursor */}
+                  <div
+                    className={`max-w-[90%] sm:max-w-[82%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-[#e2372a] text-white rounded-br-sm'
+                        : 'bg-white border border-[#e8e2da] text-[#1a1816] rounded-bl-sm'
+                    }`}
+                  >
+                    {msg.text}
+                    {msg.isStreaming && (
+                      <span
+                        className="inline-block w-1.5 h-4 ml-1 bg-[#e2372a] align-middle animate-pulse"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+
+                  {/* Compact horizontal dish recommendations */}
+                  {msg.dishIds && msg.dishIds.length > 0 && (
+                    <div className="mt-2.5 w-full space-y-2">
+                      {msg.dishIds.map((dishId) => {
+                        const dish = dishCache[dishId];
+                        if (!dish) return null;
+                        const qty =
+                          cart.items.find((item) => item.dishId === dish.id)
+                            ?.quantity ?? 0;
+                        return (
+                          <div
+                            key={dish.id}
+                            className="bg-white rounded-2xl border border-[#e8e2da] p-2.5 flex items-center gap-3"
+                          >
+                            <div className="h-16 w-20 rounded-xl overflow-hidden bg-[#f2eee9] shrink-0">
+                              <DishImage
+                                src={dish.imageUrl}
+                                alt={dish.name}
+                                className="w-full h-full"
+                              />
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <p className="text-[11px] text-[#66605a] truncate">
+                                {dish.restaurantName} ·{' '}
+                                {formatVegTag(dish.veg_type, dish.jain_friendly)}
+                              </p>
+                              <p className="text-sm font-semibold text-[#1a1816] truncate">
+                                {dish.name}
+                              </p>
+                              <div className="mt-1 flex items-center gap-2 text-[11px] text-[#66605a] tabular-nums">
+                                <span className="inline-flex items-center gap-0.5 font-medium text-[#1a1816]">
+                                  <Star className="h-3 w-3 fill-[#e2372a] text-[#e2372a]" />
+                                  {dish.rating.toFixed(1)}
+                                </span>
+                                {dish.spice_level > 0 && (
+                                  <span className="inline-flex items-center">
+                                    {Array.from({
+                                      length: Math.min(dish.spice_level, 5),
+                                    }).map((_, i) => (
+                                      <Flame
+                                        key={i}
+                                        className="h-3 w-3 fill-[#e2372a] text-[#e2372a]"
+                                      />
+                                    ))}
+                                  </span>
+                                )}
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Clock className="h-3 w-3 text-[#8c847c]" />
+                                  {dish.etaMinutes}m
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex flex-col items-end gap-1.5 shrink-0">
+                              <span className="text-sm font-bold text-[#1a1816] tabular-nums">
+                                {formatRupees(dish.price)}
+                              </span>
+                              {!dish.restaurantIsOpen ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="min-h-[30px] px-3 rounded-lg bg-[#f2eee9] text-[#8c847c] text-xs font-semibold"
+                                >
+                                  Closed
+                                </button>
+                              ) : qty > 0 ? (
+                                <div className="inline-flex items-center gap-1 bg-[#fdf1ef] rounded-lg p-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void onUpdateQty(dish.id, -1)}
+                                    aria-label={`Remove one ${dish.name}`}
+                                    className="h-6 w-6 rounded flex items-center justify-center text-[#e2372a] hover:bg-white transition-colors"
+                                  >
+                                    <Minus className="h-3 w-3" />
+                                  </button>
+                                  <span className="min-w-[18px] text-center text-xs font-bold text-[#e2372a] tabular-nums">
+                                    {qty}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void onUpdateQty(dish.id, 1)}
+                                    aria-label={`Add one more ${dish.name}`}
+                                    className="h-6 w-6 rounded flex items-center justify-center text-[#e2372a] hover:bg-white transition-colors"
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void onAddDish(dish)}
+                                  className="min-h-[30px] px-3 rounded-lg bg-[#e2372a] hover:bg-[#c92d21] text-white text-xs font-semibold transition-colors"
+                                >
+                                  Add
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <span className="mt-1 text-[10px] text-[#8c847c] px-1">
+                    {msg.timestamp}
+                  </span>
+                </div>
+              ))
+            )}
+            <div ref={scrollEndRef} />
+          </div>
+        </div>
+
+        {/* Bottom Dock: Suggested replies + Input */}
+        <div className="shrink-0 bg-white border-t border-[#e8e2da] pb-[62px] md:pb-0">
+          <div className="max-w-3xl mx-auto px-3 sm:px-6 pt-2 pb-2.5 space-y-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              {suggestedReplies.map((reply) => (
+                <button
+                  key={reply}
+                  type="button"
+                  disabled={streaming}
+                  onClick={() => void handleSend(reply)}
+                  className="min-h-[30px] px-3 rounded-full bg-[#f8f6f3] hover:bg-[#fdf1ef] hover:text-[#e2372a] disabled:opacity-50 text-xs font-medium text-[#1a1816] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {reply}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2 bg-[#f8f6f3] rounded-2xl px-2 py-1.5 border border-[#e8e2da] focus-within:border-[#e2372a] focus-within:bg-white transition-colors">
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={
+                  orderConfirm !== 'none'
+                    ? 'Type "yes" to confirm or "no" to cancel...'
+                    : 'Ask Genie for dishes, prices, or place an order...'
+                }
+                aria-label="Message Genie"
+                className="flex-1 resize-none max-h-24 px-2 py-1.5 bg-transparent text-sm text-[#1a1816] placeholder-[#8c847c] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSend()}
+                disabled={!input.trim() || streaming}
+                aria-label="Send message"
+                className="h-9 w-9 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] disabled:bg-[#d8d0c7] text-white flex items-center justify-center transition-colors shrink-0"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Cart Panel beside the Chat on Desktop */}
+      <aside
+        aria-label="Live cart"
+        className="hidden lg:flex flex-col w-80 xl:w-[360px] h-full border-l border-[#e8e2da] bg-white shrink-0"
+      >
+        <div className="h-12 px-4 border-b border-[#e8e2da] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShoppingBag className="h-4 w-4 text-[#e2372a] shrink-0" />
+            <span className="font-display text-base font-semibold text-[#1a1816] truncate">
+              Live cart
+            </span>
+            <span className="text-xs text-[#66605a] tabular-nums">
+              ({cart.itemCount})
+            </span>
+          </div>
+          {cart.itemCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void onClearCart()}
+              aria-label="Clear cart"
+              className="h-8 w-8 rounded-lg flex items-center justify-center text-[#8c847c] hover:bg-[#fdf1ef] hover:text-[#e2372a] transition-colors"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        <CartPanelContent
+          cart={cart}
+          user={user}
+          compact
+          onUpdateQty={(id, delta) => void onUpdateQty(id, delta)}
+          onPlaceOrder={onPlaceOrder}
+        />
+      </aside>
+
+      {/* Mobile Cart Bottom Sheet inside Chat */}
+      {mobileCartOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 flex flex-col justify-end bg-[#1a1816]/45 backdrop-blur-[2px]"
+          onClick={() => setMobileCartOpen(false)}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Live cart"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[82vh] bg-white rounded-t-3xl flex flex-col shadow-2xl overflow-hidden"
+          >
+            <div className="pt-2.5 pb-1 flex justify-center shrink-0">
+              <div className="w-10 h-1 rounded-full bg-[#d8d0c7]" />
+            </div>
+            <div className="px-4 pb-3 border-b border-[#e8e2da] flex items-center justify-between">
+              <span className="font-display text-lg font-semibold text-[#1a1816]">
+                Cart · {cart.itemCount} {cart.itemCount === 1 ? 'item' : 'items'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileCartOpen(false)}
+                aria-label="Close cart"
+                className="h-9 w-9 rounded-lg flex items-center justify-center text-[#66605a]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <CartPanelContent
+              cart={cart}
+              user={user}
+              compact
+              onUpdateQty={(id, delta) => void onUpdateQty(id, delta)}
+              onPlaceOrder={async () => {
+                await onPlaceOrder();
+                setMobileCartOpen(false);
+              }}
+            />
+          </aside>
+        </div>
+      )}
+
+      {/* Collapsible Chat History Overlay Drawer */}
+      {drawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex bg-[#1a1816]/40 backdrop-blur-[2px]"
+          onClick={() => setDrawerOpen(false)}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Chat history"
+            onClick={(e) => e.stopPropagation()}
+            className="w-[82%] max-w-xs h-full bg-white flex flex-col shadow-2xl"
+          >
+            <div className="px-4 py-3.5 border-b border-[#e8e2da] flex items-center justify-between">
+              <span className="font-display text-lg font-semibold text-[#1a1816]">
+                Chat history
+              </span>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close chat history"
+                className="h-9 w-9 rounded-lg flex items-center justify-center text-[#66605a] hover:bg-[#f8f6f3]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-3">
+              <button
+                type="button"
+                onClick={() => {
+                  void onNewThread();
+                  setOrderConfirm('none');
+                  setDrawerOpen(false);
+                }}
+                className="w-full min-h-[42px] rounded-xl bg-[#fdf1ef] hover:bg-[#fae2de] text-[#e2372a] text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Plus className="h-4 w-4" />
+                <span>New chat</span>
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1">
+              {threads.map((thread) => {
+                const active = thread.id === activeThreadId;
+                return (
+                  <div
+                    key={thread.id}
+                    className={`flex items-center gap-1 px-2 py-1.5 rounded-xl transition-colors ${
+                      active
+                        ? 'bg-[#f8f6f3] text-[#1a1816]'
+                        : 'text-[#66605a] hover:bg-[#f8f6f3]/60 hover:text-[#1a1816]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectThread(thread.id);
+                        setOrderConfirm('none');
+                        setDrawerOpen(false);
+                      }}
+                      className="flex-1 text-left px-1.5 py-1 min-w-0"
+                    >
+                      <div className="text-sm font-semibold truncate">
+                        {thread.title}
+                      </div>
+                      <div className="text-xs text-[#8c847c] mt-0.5 tabular-nums">
+                        {thread.updatedAt}
+                      </div>
+                    </button>
+                    {threads.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteThread(thread.id)}
+                        aria-label={`Delete ${thread.title}`}
+                        className="h-8 w-8 rounded-lg flex items-center justify-center text-[#8c847c] hover:text-[#e2372a] shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}

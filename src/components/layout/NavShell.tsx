@@ -17,7 +17,11 @@ interface NavShellProps {
   liveOrderCount: number;
 }
 
-const NAV_ITEMS: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }> }[] = [
+const NAV_ITEMS: {
+  id: AppTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+}[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'orders', label: 'Orders', icon: ReceiptText },
@@ -33,10 +37,8 @@ export function NavShell({
 }: NavShellProps) {
   return (
     <>
-      {/* Slim Top Bar (Desktop 3-zone contract; compact mobile header) */}
       <header className="sticky top-0 z-30 shrink-0 h-[56px] md:h-[64px] bg-white/95 backdrop-blur-md border-b border-[#e8e2da]">
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
-          {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
             onClick={() => onSelectTab('home')}
@@ -45,7 +47,6 @@ export function NavShell({
             Genie by Twiggy
           </button>
 
-          {/* Zone 2: Desktop single-line nav links */}
           <nav
             aria-label="Primary"
             className="hidden md:flex items-center gap-8 text-sm font-medium"
@@ -77,7 +78,6 @@ export function NavShell({
             })}
           </nav>
 
-          {/* Zone 3: Single primary action — Cart button with count */}
           <button
             type="button"
             onClick={onOpenCart}
@@ -99,7 +99,6 @@ export function NavShell({
         </div>
       </header>
 
-      {/* Bottom Tab Bar (Mobile only) */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-[62px] bg-white/95 backdrop-blur-md border-t border-[#e8e2da] grid grid-cols-4 items-center px-1"

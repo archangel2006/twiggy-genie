@@ -1,19 +1,25 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check, MapPin } from 'lucide-react';
+import { ArrowRight, Check } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
-  Allergen,
-  BENGALURU_AREAS,
+  CITIES,
   DIET_OPTIONS,
-  DISH_IMAGES,
-  DietType,
-  UserProfile,
+  type Allergen,
+  type CityName,
+  type DietType,
+  type UserProfile,
+} from '../../../shared/types';
+import {
   formatRupees,
-} from '../data/bengaluruData';
-import { DishImage } from './DishImage';
+  getAreasForCity,
+  getDefaultArea,
+  login,
+  signup,
+  updateMe,
+} from '../../api';
+import { DishImage } from '../layout/DishImage';
 
 interface AuthOnboardingProps {
-  initialMode?: 'login' | 'signup';
   pendingUser?: UserProfile | null;
   onAuthComplete: (user: UserProfile) => void;
 }
@@ -21,36 +27,50 @@ interface AuthOnboardingProps {
 type AuthStep = 'auth' | 'onboarding';
 
 export function AuthOnboarding({
-  initialMode = 'login',
   pendingUser = null,
   onAuthComplete,
 }: AuthOnboardingProps) {
   const [step, setStep] = useState<AuthStep>(
     pendingUser && !pendingUser.onboardingComplete ? 'onboarding' : 'auth',
   );
-  const [mode, setMode] = useState<'login' | 'signup'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'signup'>('login');
+  const [submitting, setSubmitting] = useState(false);
 
-  // Auth form fields
-  const [name, setName] = useState(pendingUser?.name || '');
-  const [email, setEmail] = useState(pendingUser?.email || '');
+  const [name, setName] = useState(pendingUser?.name ?? '');
+  const [email, setEmail] = useState(pendingUser?.email ?? '');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
-  // Onboarding fields
-  const [address, setAddress] = useState(
-    pendingUser?.address || '12th Main, Indiranagar',
+  const initialCity: CityName = pendingUser?.city ?? 'Bengaluru';
+  const initialArea =
+    getAreasForCity(initialCity).find((a) => a.id === pendingUser?.areaId) ??
+    getDefaultArea(initialCity);
+
+  const [city, setCity] = useState<CityName>(initialCity);
+  const [areaId, setAreaId] = useState<string>(initialArea.id);
+  const [addressLine, setAddressLine] = useState<string>(
+    pendingUser?.addressLine ?? '',
   );
-  const [city, setCity] = useState(pendingUser?.city || 'Bengaluru');
-  const [diet, setDiet] = useState<DietType>(pendingUser?.diet || 'non-veg');
-  const [allergies, setAllergies] = useState<Allergen[]>(
-    pendingUser?.allergies || [],
+  const [diet, setDiet] = useState<DietType>(pendingUser?.diet ?? 'nonveg');
+  const [allergens, setAllergens] = useState<Allergen[]>(
+    pendingUser?.allergens ?? [],
   );
   const [defaultBudget, setDefaultBudget] = useState<number>(
-    pendingUser?.defaultBudget || 600,
+    pendingUser?.defaultBudget ?? 600,
   );
   const [onboardingError, setOnboardingError] = useState('');
 
-  const handleAuthSubmit = (event: React.FormEvent) => {
+  const cityAreas = getAreasForCity(city);
+  const selectedArea =
+    cityAreas.find((a) => a.id === areaId) ?? getDefaultArea(city);
+
+  const handleCityChange = (nextCity: CityName) => {
+    setCity(nextCity);
+    const defaultArea = getDefaultArea(nextCity);
+    setAreaId(defaultArea.id);
+  };
+
+  const handleAuthSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setAuthError('');
 
@@ -68,70 +88,95 @@ export function AuthOnboarding({
       return;
     }
 
-    const derivedName =
-      name.trim() ||
-      trimmedEmail
-        .split('@')[0]
-        .replace(/[._-]+/g, ' ')
-        .replace(/\b\w/g, (ch) => ch.toUpperCase());
+    setSubmitting(true);
+    try {
+      const user =
+        mode === 'signup'
+          ? await signup({ name: name.trim(), email: trimmedEmail, password })
+          : await login({ email: trimmedEmail, password });
 
-    setName(derivedName);
-    setStep('onboarding');
+      if (user.onboardingComplete) {
+        onAuthComplete(user);
+        return;
+      }
+
+      setName(user.name);
+      setEmail(user.email);
+      setCity(user.city);
+      setAreaId(user.areaId);
+      setStep('onboarding');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleQuickDemo = () => {
-    setName('Ananya Rao');
-    setEmail('ananya@bengaluru.in');
-    setPassword('demo1234');
-    setAddress('12th Main, Indiranagar');
-    setCity('Bengaluru');
-    setDiet('veg');
-    setAllergies(['nuts']);
-    setDefaultBudget(600);
-    setAuthError('');
-    setStep('onboarding');
+  const handleQuickDemo = async () => {
+    setSubmitting(true);
+    try {
+      const user = await signup({
+        name: 'Ananya Rao',
+        email: 'ananya@twiggy.in',
+        password: 'demo',
+      });
+      setName(user.name);
+      setEmail(user.email);
+      setCity('Bengaluru');
+      setAreaId(getDefaultArea('Bengaluru').id);
+      setAddressLine('Flat 402, 12th Main');
+      setDiet('veg');
+      setAllergens(['peanut']);
+      setDefaultBudget(600);
+      setAuthError('');
+      setStep('onboarding');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const toggleAllergy = (item: Allergen) => {
-    setAllergies((prev) =>
+  const toggleAllergen = (item: Allergen) => {
+    setAllergens((prev) =>
       prev.includes(item) ? prev.filter((a) => a !== item) : [...prev, item],
     );
   };
 
-  const handleOnboardingSubmit = (event: React.FormEvent) => {
+  const handleOnboardingSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setOnboardingError('');
 
-    if (address.trim().length < 5) {
-      setOnboardingError('Please enter your street address or apartment.');
-      return;
-    }
-    if (city.trim().length < 2) {
-      setOnboardingError('Please enter your city.');
+    if (addressLine.trim().length < 3) {
+      setOnboardingError('Please enter your flat, street, or building line.');
       return;
     }
 
-    onAuthComplete({
-      id: `user-${Date.now()}`,
-      name: name.trim() || 'Guest',
-      email: email.trim().toLowerCase() || 'guest@twiggy.in',
-      address: address.trim(),
-      city: city.trim(),
-      diet,
-      allergies,
-      defaultBudget,
-      onboardingComplete: true,
-    });
+    setSubmitting(true);
+    try {
+      const updated = await updateMe({
+        name: name.trim() || 'Guest',
+        email: email.trim().toLowerCase() || 'guest@twiggy.in',
+        city,
+        areaId: selectedArea.id,
+        areaName: selectedArea.name,
+        lat: selectedArea.lat,
+        lng: selectedArea.lng,
+        addressLine: addressLine.trim(),
+        diet,
+        allergens,
+        defaultBudget,
+        onboardingComplete: true,
+      });
+      onAuthComplete(updated);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
     <div className="min-h-screen bg-[#f8f6f3] text-[#1a1816] flex flex-col lg:flex-row">
-      {/* Left editorial showcase on desktop */}
-      <aside className="hidden lg:flex lg:w-[46%] xl:w-[48%] relative flex-col justify-between bg-[#1a1816] text-white p-12 overflow-hidden">
+      <aside className="hidden lg:flex lg:w-[44%] xl:w-[46%] relative flex-col justify-between bg-[#1a1816] text-white p-12 overflow-hidden">
         <div className="absolute inset-0">
           <DishImage
-            src={DISH_IMAGES.biryani}
-            alt="Aromatic Bengaluru dum biryani"
+            src="/src/assets/images/dish_biryani_1798186820574.jpg"
+            alt="Aromatic dum biryani"
             className="w-full h-full opacity-55"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#1a1816]/90 via-[#1a1816]/45 to-[#1a1816]/60" />
@@ -144,28 +189,26 @@ export function AuthOnboarding({
         </div>
 
         <div className="relative z-10 max-w-md">
-          <h1 className="font-display text-4xl xl:text-[2.9rem] font-semibold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
-            Bengaluru&apos;s finest kitchens, matched to how you eat.
+          <h1 className="font-display text-4xl xl:text-[2.85rem] font-semibold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
+            120 kitchens across six cities, tailored to how you eat.
           </h1>
           <p className="mt-5 text-[15px] leading-relaxed text-white/80">
-            Set your diet and allergies once. Browse and chat safely across
-            Malleshwaram, Indiranagar, Koramangala, and Jayanagar—without ever
-            seeing a dish that isn&apos;t right for you.
+            Choose your city, neighborhood, diet, and allergens once. Browse and
+            chat safely across Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, and
+            Pune.
           </p>
           <div className="mt-8 flex items-center gap-3 text-xs text-white/75">
             <span>Diet-first filtering</span>
             <span aria-hidden="true">·</span>
             <span>Allergen protection</span>
             <span aria-hidden="true">·</span>
-            <span>Confirmed ordering</span>
+            <span>Explicit ordering</span>
           </div>
         </div>
       </aside>
 
-      {/* Right form surface */}
       <main className="flex-1 flex flex-col justify-center px-5 py-10 sm:px-10 lg:px-14 xl:px-20">
         <div className="w-full max-w-lg mx-auto">
-          {/* Mobile brand wordmark */}
           <div className="lg:hidden mb-8">
             <span className="font-display text-2xl font-semibold tracking-tight text-[#1a1816]">
               Genie by Twiggy
@@ -210,8 +253,8 @@ export function AuthOnboarding({
               </h2>
               <p className="mt-2 text-sm text-[#66605a]">
                 {mode === 'login'
-                  ? 'Sign in to continue to your Bengaluru menu and orders.'
-                  : 'Tell us your food preferences once after signing up.'}
+                  ? 'Sign in to access menus across all six Twiggy cities.'
+                  : 'Set your location and food preferences once after signing up.'}
               </p>
 
               <form onSubmit={handleAuthSubmit} className="mt-7 space-y-4">
@@ -276,7 +319,8 @@ export function AuthOnboarding({
 
                 <button
                   type="submit"
-                  className="w-full h-12 mt-2 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                  disabled={submitting}
+                  className="w-full h-12 mt-2 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
                   <span>{mode === 'login' ? 'Continue' : 'Create account'}</span>
                   <ArrowRight className="h-4 w-4" />
@@ -285,10 +329,11 @@ export function AuthOnboarding({
 
               <div className="mt-6 pt-6 border-t border-[#e8e2da] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <span className="text-xs text-[#66605a]">
-                  Want to explore quickly with a sample profile?
+                  Want to jump in quickly with a sample profile?
                 </span>
                 <button
                   type="button"
+                  disabled={submitting}
                   onClick={handleQuickDemo}
                   className="text-sm font-semibold text-[#e2372a] hover:text-[#c92d21] transition-colors whitespace-nowrap self-start sm:self-auto"
                 >
@@ -305,41 +350,22 @@ export function AuthOnboarding({
                 <button
                   type="button"
                   onClick={() => setStep('auth')}
-                  className="text-xs font-semibold text-[#66605a] hover:text-[#1a1816] whitespace-nowrap"
+                  className="text-xs font-semibold text-[#66605a] hover:text-[#1a1816]"
                 >
                   Back
                 </button>
               </div>
               <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-[#1a1816]">
-                Set your table preferences
+                Set your preferences
               </h2>
               <p className="mt-2 text-sm text-[#66605a]">
-                We will always hide dishes that break your diet or contain any
-                listed allergen.
+                Dishes that break your diet or contain any listed allergen are
+                always hidden.
               </p>
 
-              <form onSubmit={handleOnboardingSubmit} className="mt-6 space-y-6">
-                {/* Address & City */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                  <div className="sm:col-span-2">
-                    <label
-                      htmlFor="onboard-address"
-                      className="block text-xs font-semibold text-[#1a1816] mb-1.5"
-                    >
-                      Delivery address
-                    </label>
-                    <div className="relative">
-                      <MapPin className="h-4 w-4 text-[#8c847c] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="onboard-address"
-                        type="text"
-                        value={address}
-                        onChange={(e) => setAddress(e.target.value)}
-                        placeholder="Flat, street, neighborhood"
-                        className="w-full h-11 pl-10 pr-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
-                      />
-                    </div>
-                  </div>
+              <form onSubmit={handleOnboardingSubmit} className="mt-6 space-y-5">
+                {/* City & Area dropdowns */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
                     <label
                       htmlFor="onboard-city"
@@ -347,40 +373,67 @@ export function AuthOnboarding({
                     >
                       City
                     </label>
-                    <input
+                    <select
                       id="onboard-city"
-                      type="text"
                       value={city}
-                      onChange={(e) => setCity(e.target.value)}
+                      onChange={(e) => handleCityChange(e.target.value as CityName)}
                       className="w-full h-11 px-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
-                    />
+                    >
+                      {CITIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="onboard-area"
+                      className="block text-xs font-semibold text-[#1a1816] mb-1.5"
+                    >
+                      Area
+                    </label>
+                    <select
+                      id="onboard-area"
+                      value={selectedArea.id}
+                      onChange={(e) => setAreaId(e.target.value)}
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
+                    >
+                      {cityAreas.map((area) => (
+                        <option key={area.id} value={area.id}>
+                          {area.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
 
-                {/* Quick Bengaluru neighborhood suggestions */}
-                <div className="flex flex-wrap gap-2">
-                  {BENGALURU_AREAS.slice(0, 4).map((area) => (
-                    <button
-                      key={area}
-                      type="button"
-                      onClick={() => {
-                        setAddress(area);
-                        setCity('Bengaluru');
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                        address === area
-                          ? 'bg-[#fdf1ef] text-[#e2372a]'
-                          : 'bg-[#f8f6f3] text-[#66605a] hover:text-[#1a1816]'
-                      }`}
-                    >
-                      {area}
-                    </button>
-                  ))}
+                <p className="text-[11px] text-[#8c847c] tabular-nums -mt-3">
+                  Coordinates: {selectedArea.lat.toFixed(4)}, {selectedArea.lng.toFixed(4)}
+                </p>
+
+                {/* Typed address line */}
+                <div>
+                  <label
+                    htmlFor="onboard-address"
+                    className="block text-xs font-semibold text-[#1a1816] mb-1.5"
+                  >
+                    Address line
+                  </label>
+                  <input
+                    id="onboard-address"
+                    type="text"
+                    value={addressLine}
+                    onChange={(e) => setAddressLine(e.target.value)}
+                    placeholder="Flat / floor, building, street"
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#f8f6f3] text-[#1a1816] placeholder-[#8c847c] text-sm border border-[#e8e2da] focus:border-[#e2372a] focus:bg-white transition-colors"
+                  />
                 </div>
 
                 {/* Diet selection */}
                 <div>
-                  <span className="block text-xs font-semibold text-[#1a1816] mb-2.5">
+                  <span className="block text-xs font-semibold text-[#1a1816] mb-2">
                     Diet preference
                   </span>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -418,26 +471,26 @@ export function AuthOnboarding({
                   </div>
                 </div>
 
-                {/* Allergies */}
+                {/* Allergens */}
                 <div>
-                  <div className="flex items-center justify-between mb-2.5">
+                  <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-semibold text-[#1a1816]">
-                      Allergies to exclude
+                      Allergens to exclude
                     </span>
                     <span className="text-xs text-[#8c847c]">
-                      {allergies.length === 0
+                      {allergens.length === 0
                         ? 'None selected'
-                        : `${allergies.length} excluded`}
+                        : `${allergens.length} excluded`}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {ALLERGEN_OPTIONS.map((option) => {
-                      const selected = allergies.includes(option.value);
+                      const selected = allergens.includes(option.value);
                       return (
                         <button
                           key={option.value}
                           type="button"
-                          onClick={() => toggleAllergy(option.value)}
+                          onClick={() => toggleAllergen(option.value)}
                           className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap ${
                             selected
                               ? 'bg-[#e2372a] border-[#e2372a] text-white'
@@ -451,7 +504,7 @@ export function AuthOnboarding({
                   </div>
                 </div>
 
-                {/* Default budget */}
+                {/* Budget slider */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <label
@@ -489,9 +542,10 @@ export function AuthOnboarding({
 
                 <button
                   type="submit"
-                  className="w-full h-12 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                  disabled={submitting}
+                  className="w-full h-12 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
-                  <span>Start exploring Bengaluru</span>
+                  <span>Start exploring {city}</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </form>
