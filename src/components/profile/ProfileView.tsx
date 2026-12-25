@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, LogOut } from 'lucide-react';
+import { Check, LogOut, ShieldAlert } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
   CITIES,
@@ -7,12 +7,14 @@ import {
   type Allergen,
   type CityName,
   type DietType,
+  type SafetyEvent,
   type UserProfile,
 } from '../../../shared/types';
 import {
   formatRupees,
   getAreasForCity,
   getDefaultArea,
+  getSafetyEvents,
   searchDishes,
 } from '../../api';
 
@@ -37,6 +39,8 @@ export function ProfileView({
   const [safeCount, setSafeCount] = useState<number | null>(null);
   const [totalInCity, setTotalInCity] = useState<number | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [safetyEvents, setSafetyEvents] = useState<SafetyEvent[]>([]);
+  const [safetyReloadKey, setSafetyReloadKey] = useState(0);
 
   const cityAreas = getAreasForCity(city);
   const selectedArea =
@@ -73,6 +77,20 @@ export function ProfileView({
     };
   }, [city, selectedArea.lat, selectedArea.lng, diet, allergens]);
 
+  useEffect(() => {
+    let active = true;
+    getSafetyEvents(50)
+      .then((events) => {
+        if (active) setSafetyEvents(events);
+      })
+      .catch(() => {
+        if (active) setSafetyEvents([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user, safetyReloadKey]);
+
   const handleCityChange = (nextCity: CityName) => {
     setSavedNotice(false);
     setCity(nextCity);
@@ -103,6 +121,7 @@ export function ProfileView({
       allergens,
       defaultBudget,
     });
+    setSafetyReloadKey((k) => k + 1);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 3000);
   };
@@ -352,6 +371,60 @@ export function ProfileView({
           </button>
         </div>
       </form>
+
+      {/* Safety History */}
+      <section
+        aria-labelledby="safety-history-heading"
+        className="mt-8 bg-white rounded-3xl p-6 sm:p-8 soft-card-shadow"
+      >
+        <div className="flex items-start gap-3">
+          <div className="h-9 w-9 rounded-xl bg-[#fdf1ef] text-[#e2372a] flex items-center justify-center shrink-0">
+            <ShieldAlert className="h-4 w-4" />
+          </div>
+          <div>
+            <h2
+              id="safety-history-heading"
+              className="font-display text-lg font-semibold text-[#1a1816]"
+            >
+              Safety history
+            </h2>
+            <p className="mt-0.5 text-xs text-[#66605a]">
+              Allergen details are as listed by the restaurant.
+            </p>
+          </div>
+        </div>
+
+        {safetyEvents.length === 0 ? (
+          <p className="mt-5 text-xs text-[#8c847c]">
+            No blocked items or restriction changes logged yet.
+          </p>
+        ) : (
+          <ul className="mt-5 divide-y divide-[#f2eee9]">
+            {safetyEvents.map((event) => (
+              <li
+                key={event.id}
+                className="py-3 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-xs"
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold text-[#1a1816]">
+                    {event.dishName || event.dishId || 'Profile update'}
+                  </span>{' '}
+                  <span className="text-[#66605a]">— {event.reason}</span>
+                </div>
+                <div className="text-[#8c847c] shrink-0 tabular-nums">
+                  {event.action.replace('_', ' ')} · {event.source} ·{' '}
+                  {new Date(event.createdAt).toLocaleString('en-IN', {
+                    day: 'numeric',
+                    month: 'short',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }

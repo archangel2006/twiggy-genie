@@ -1,218 +1,211 @@
 import type {
-  CartItem,
-  OrderPreview,
+  CanonicalOrderStatus,
+  CityName,
+  OrderItemSnapshot,
   OrderRecord,
+  OrderStatus,
+  PreviewOrderResponse,
+  UnsafeDishConflict,
   UserProfile,
 } from '../../shared/types';
-import { buildCartSummary, checkItemsSafety } from './cartApi';
-import {
-  STORAGE_KEYS,
-  loadDataset,
-  readStorage,
-  simulateLatency,
-  writeStorage,
-} from './dataStore';
-import { computeLiveOrderStatus } from './guardrails';
+import { attachDishImage } from './dishImages';
+import { ApiClientError, apiRequest, getAuthToken } from './httpClient';
 
-/**
- * Shaped like future endpoints:
- * - POST /api/orders/preview
- * - GET  /api/orders
- * - POST /api/orders
- * - GET  /api/orders/:id
- * - POST /api/orders/:id/cancel
- */
-
-function generateOrderId(): string {
-  const num = Math.floor(1000 + Math.random() * 8999);
-  return `TWG-2026-${num}`;
+interface ServerOrderDto {
+  id: string;
+  group_id: string;
+  user_id: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  city: CityName;
+  items: OrderItemSnapshot[];
+  total: number;
+  status: CanonicalOrderStatus;
+  eta_minutes: number;
+  prep_minutes: number;
+  delivery_address: string;
+  placed_at: string;
+  cancelled_at: string | null;
 }
 
-async function seedOrdersIfEmpty(): Promise<OrderRecord[]> {
-  const existing = readStorage<OrderRecord[] | null>(STORAGE_KEYS.orders, null);
-  if (existing) return existing;
+const STATUS_LABEL_MAP: Record<CanonicalOrderStatus, OrderStatus> = {
+  PLACED: 'Placed',
+  ACCEPTED: 'Accepted',
+  PREPARING: 'Preparing',
+  OUT_FOR_DELIVERY: 'Out for delivery',
+  DELIVERED: 'Delivered',
+  CANCELLED: 'Cancelled',
+};
 
-  const { restaurantById, rawDishes } = await loadDataset();
-  const r1 = restaurantById.get('R001');
-  const d1 = rawDishes.find((d) => d.id === 'D0001');
-  const d6 = rawDishes.find((d) => d.id === 'D0006');
-  const r7 = restaurantById.get('R007');
-  const r7Dish = rawDishes.find((d) => d.restaurant_id === 'R007');
-
-  const now = Date.now();
-  const seeded: OrderRecord[] = [];
-
-  if (r1 && d1 && d6) {
-    seeded.push({
-      id: 'TWG-2026-8419',
-      restaurantId: r1.id,
-      restaurantName: r1.name,
-      city: r1.city,
-      items: [
-        { dishId: d1.id, name: d1.name, price: d1.price, quantity: 1 },
-        { dishId: d6.id, name: d6.name, price: d6.price, quantity: 1 },
-      ],
-      total: d1.price + d6.price,
-      status: 'Preparing',
-      placedAtMs: now - 21_000,
-      placedAtLabel: 'Just now',
-      deliveryAddress: 'Indiranagar, Bengaluru',
-      estimatedMins: 24,
-    });
-  }
-
-  if (r7 && r7Dish) {
-    seeded.push({
-      id: 'TWG-2026-7932',
-      restaurantId: r7.id,
-      restaurantName: r7.name,
-      city: r7.city,
-      items: [
-        {
-          dishId: r7Dish.id,
-          name: r7Dish.name,
-          price: r7Dish.price,
-          quantity: 1,
-        },
-      ],
-      total: r7Dish.price,
-      status: 'Delivered',
-      placedAtMs: now - 3 * 24 * 60 * 60 * 1000,
-      placedAtLabel: '22 Dec 2026, 8:15 PM',
-      deliveryAddress: 'Indiranagar, Bengaluru',
-      estimatedMins: 28,
-    });
-  }
-
-  writeStorage(STORAGE_KEYS.orders, seeded);
-  return seeded;
-}
-
-export async function previewOrder(user: UserProfile): Promise<OrderPreview> {
-  await simulateLatency(25);
-  const items = readStorage<CartItem[]>(STORAGE_KEYS.cart, []);
-  const summary = await buildCartSummary(items, user);
-  const conflicts = await checkItemsSafety(
-    items.map((i) => i.dishId),
-    user.diet,
-    user.allergens,
-  );
+function mapServerOrder(dto: ServerOrderDto): OrderRecord {
+  const placedAtMs = new Date(dto.placed_at).getTime();
+  const placedAtLabel = new Date(placedAtMs).toLocaleString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
   return {
-    groups: summary.groups,
-    itemCount: summary.itemCount,
-    total: summary.total,
-    hasClosedRestaurant: summary.hasClosedRestaurant,
-    requiresDoubleConfirm: summary.requiresDoubleConfirm,
-    overBudgetBy: Math.max(0, summary.total - user.defaultBudget),
-    conflicts,
+    id: dto.id,
+    restaurantId: dto.restaurant_id,
+    restaurantName: dto.restaurant_name,
+    city: dto.city,
+    items: dto.items,
+    total: dto.total,
+    status: STATUS_LABEL_MAP[dto.status] ?? 'Placed',
+    placedAtMs,
+    placedAtLabel,
+    deliveryAddress: dto.delivery_address,
+    estimatedMins: dto.eta_minutes,
+    cancelledAtMs: dto.cancelled_at
+      ? new Date(dto.cancelled_at).getTime()
+      : undefined,
+  };
+}
+
+export async function previewOrder(maxTotal?: number): Promise<PreviewOrderResponse> {
+  const res = await apiRequest<PreviewOrderResponse>('/api/orders/preview', {
+    method: 'POST',
+    body: maxTotal !== undefined ? { max_total: maxTotal } : {},
+  });
+  return {
+    ...res,
+    groups: res.groups.map((g) => ({
+      ...g,
+      items: g.items.map((item) => ({
+        ...item,
+        dish: attachDishImage(item.dish),
+      })),
+    })),
   };
 }
 
 export async function listOrders(): Promise<OrderRecord[]> {
-  await simulateLatency(25);
-  const orders = await seedOrdersIfEmpty();
-  const now = Date.now();
-  const synced = orders.map((order) => ({
-    ...order,
-    status: computeLiveOrderStatus(order.placedAtMs, order.status, now),
-  }));
-  writeStorage(STORAGE_KEYS.orders, synced);
-  return synced;
+  if (!getAuthToken()) return [];
+  const res = await apiRequest<{ orders: ServerOrderDto[] }>('/api/orders');
+  return res.orders.map(mapServerOrder);
 }
 
 export async function getOrder(orderId: string): Promise<OrderRecord | null> {
-  const orders = await listOrders();
-  return orders.find((o) => o.id === orderId) ?? null;
+  try {
+    const res = await apiRequest<{ order: ServerOrderDto }>(
+      `/api/orders/${encodeURIComponent(orderId)}`,
+    );
+    return mapServerOrder(res.order);
+  } catch {
+    return null;
+  }
 }
 
 export async function createOrdersFromCart(
-  user: UserProfile,
+  _user: UserProfile,
+  options?: { confirmHighValue?: boolean },
 ): Promise<{
   orders: OrderRecord[];
   error?: string;
-  conflicts?: Awaited<ReturnType<typeof checkItemsSafety>>;
+  conflicts?: UnsafeDishConflict[];
 }> {
-  await simulateLatency(60);
-  const preview = await previewOrder(user);
-
-  if (preview.groups.length === 0) {
-    return { orders: [], error: 'Your cart is empty.' };
+  try {
+    const preview = await previewOrder();
+    const res = await apiRequest<{
+      group_id: string;
+      order_id: string;
+      orders: ServerOrderDto[];
+    }>('/api/orders', {
+      method: 'POST',
+      body: {
+        confirmation_id: preview.confirmation_id,
+        confirm_high_value: options?.confirmHighValue ?? false,
+      },
+    });
+    return { orders: res.orders.map(mapServerOrder) };
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      return {
+        orders: [],
+        error: err.message,
+        conflicts: err.conflicts,
+      };
+    }
+    return { orders: [], error: 'Could not place order.' };
   }
-  if (preview.conflicts.length > 0) {
-    return {
-      orders: [],
-      error: 'One or more cart items conflict with your diet or allergens.',
-      conflicts: preview.conflicts,
-    };
-  }
-  if (preview.hasClosedRestaurant) {
-    return {
-      orders: [],
-      error: 'Closed restaurants cannot be ordered from.',
-    };
-  }
-
-  const nowMs = Date.now();
-  const placedAtLabel = `Today, ${new Date(nowMs).toLocaleTimeString('en-IN', {
-    hour: 'numeric',
-    minute: '2-digit',
-  })}`;
-  const addressText = [user.addressLine, user.areaName, user.city]
-    .filter(Boolean)
-    .join(', ');
-
-  const created: OrderRecord[] = preview.groups.map((group) => ({
-    id: generateOrderId(),
-    restaurantId: group.restaurant.id,
-    restaurantName: group.restaurant.name,
-    city: group.restaurant.city,
-    items: group.items.map(({ dish, quantity }) => ({
-      dishId: dish.id,
-      name: dish.name,
-      price: dish.price,
-      quantity,
-    })),
-    total: group.subtotal,
-    status: 'Placed',
-    placedAtMs: nowMs,
-    placedAtLabel,
-    deliveryAddress: addressText,
-    estimatedMins:
-      group.items[0]?.dish.etaMinutes ?? group.restaurant.etaMinutes ?? 28,
-  }));
-
-  const existing = await seedOrdersIfEmpty();
-  const next = [...created, ...existing];
-  writeStorage(STORAGE_KEYS.orders, next);
-  writeStorage(STORAGE_KEYS.cart, []);
-
-  return { orders: created };
 }
 
 export async function cancelOrder(
   orderId: string,
 ): Promise<{ order: OrderRecord | null; error?: string }> {
-  await simulateLatency(40);
-  const orders = await listOrders();
-  const target = orders.find((o) => o.id === orderId);
-  if (!target) return { order: null, error: 'Order not found.' };
-  if (
-    target.status === 'Out for delivery' ||
-    target.status === 'Delivered' ||
-    target.status === 'Cancelled'
-  ) {
-    return {
-      order: target,
-      error: `Cannot cancel order once it is ${target.status.toLowerCase()}.`,
-    };
+  try {
+    const res = await apiRequest<{ order: ServerOrderDto }>(
+      `/api/orders/${encodeURIComponent(orderId)}/cancel`,
+      { method: 'POST' },
+    );
+    return { order: mapServerOrder(res.order) };
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      return { order: null, error: err.message };
+    }
+    return { order: null, error: 'Could not cancel order.' };
   }
+}
 
-  const updated: OrderRecord = {
-    ...target,
-    status: 'Cancelled',
-    cancelledAtMs: Date.now(),
-  };
-  const next = orders.map((o) => (o.id === orderId ? updated : o));
-  writeStorage(STORAGE_KEYS.orders, next);
-  return { order: updated };
+/**
+ * Fetch-based SSE subscription to /api/orders/stream so Authorization: Bearer
+ * can be sent (native EventSource does not support custom headers).
+ */
+export function subscribeOrderStream(
+  onStatusEvent: (event: {
+    order_id: string;
+    status: CanonicalOrderStatus;
+    eta_minutes: number;
+    restaurant_name: string;
+  }) => void,
+): () => void {
+  const token = getAuthToken();
+  if (!token) return () => undefined;
+
+  const controller = new AbortController();
+
+  (async () => {
+    try {
+      const res = await fetch('/api/orders/stream', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() ?? '';
+        for (const chunk of parts) {
+          const dataLine = chunk
+            .split('\n')
+            .find((line) => line.startsWith('data:'));
+          if (!dataLine) continue;
+          try {
+            const payload = JSON.parse(dataLine.slice(5).trim()) as {
+              order_id: string;
+              status: CanonicalOrderStatus;
+              eta_minutes: number;
+              restaurant_name: string;
+            };
+            onStatusEvent(payload);
+          } catch {
+            // ignore malformed chunk
+          }
+        }
+      }
+    } catch {
+      // stream aborted or closed
+    }
+  })();
+
+  return () => controller.abort();
 }

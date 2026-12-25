@@ -106,6 +106,10 @@ export function AuthOnboarding({
       setCity(user.city);
       setAreaId(user.areaId);
       setStep('onboarding');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Unable to authenticate. Please try again.',
+      );
     } finally {
       setSubmitting(false);
     }
@@ -113,12 +117,25 @@ export function AuthOnboarding({
 
   const handleQuickDemo = async () => {
     setSubmitting(true);
+    setAuthError('');
     try {
-      const user = await signup({
-        name: 'Ananya Rao',
-        email: 'ananya@twiggy.in',
-        password: 'demo',
-      });
+      let user: UserProfile;
+      try {
+        user = await signup({
+          name: 'Ananya Rao',
+          email: 'ananya@twiggy.in',
+          password: 'demo',
+        });
+      } catch {
+        user = await login({
+          email: 'ananya@twiggy.in',
+          password: 'demo',
+        });
+      }
+      if (user.onboardingComplete) {
+        onAuthComplete(user);
+        return;
+      }
       setName(user.name);
       setEmail(user.email);
       setCity('Bengaluru');
@@ -127,8 +144,11 @@ export function AuthOnboarding({
       setDiet('veg');
       setAllergens(['peanut']);
       setDefaultBudget(600);
-      setAuthError('');
       setStep('onboarding');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not start demo account.',
+      );
     } finally {
       setSubmitting(false);
     }

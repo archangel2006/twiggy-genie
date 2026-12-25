@@ -10,7 +10,7 @@ import type {
 import {
   addCartItem,
   cancelOrder,
-  checkItemsSafety,
+  checkCartItemsSafetyLocally,
   clearCart,
   createChat,
   createOrdersFromCart,
@@ -21,7 +21,7 @@ import {
   listChats,
   listOrders,
   logout,
-  removeCartItems,
+  subscribeOrderStream,
   updateCartItemQuantity,
   updateMe,
 } from './api';
@@ -83,17 +83,20 @@ export default function App() {
     let active = true;
     async function bootstrap() {
       const me = await getMe();
-      const [cartData, orderData, chatData] = await Promise.all([
-        getCart(me),
-        listOrders(),
-        listChats(),
-      ]);
+      const chatData = await listChats();
       if (!active) return;
       setUser(me);
-      setCart(cartData);
-      setOrders(orderData);
       setThreads(chatData);
       setActiveThreadId(chatData[0]?.id ?? '');
+      if (me) {
+        const [cartData, orderData] = await Promise.all([
+          getCart(me).catch(() => EMPTY_CART),
+          listOrders().catch(() => []),
+        ]);
+        if (!active) return;
+        setCart(cartData);
+        setOrders(orderData);
+      }
       setBooting(false);
     }
     void bootstrap();
@@ -121,24 +124,34 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!hasLiveOrders) return;
+    if (!user || !hasLiveOrders) return;
+    const unsubscribe = subscribeOrderStream(() => {
+      void refreshOrders();
+    });
     const timer = window.setInterval(() => {
       void refreshOrders();
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [hasLiveOrders, refreshOrders]);
+    }, 15_000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(timer);
+    };
+  }, [user, hasLiveOrders, refreshOrders]);
 
   const handleAuthComplete = async (completedUser: UserProfile) => {
     setUser(completedUser);
-    const updatedCart = await getCart(completedUser);
+    const [updatedCart, orderData] = await Promise.all([
+      getCart(completedUser).catch(() => EMPTY_CART),
+      listOrders().catch(() => []),
+    ]);
     setCart(updatedCart);
+    setOrders(orderData);
     setActiveTab('home');
   };
 
   const handleSaveProfile = async (nextProfile: UserProfile) => {
     if (cart.items.length > 0) {
-      const conflicts = await checkItemsSafety(
-        cart.items.map((i) => i.dishId),
+      const conflicts = checkCartItemsSafetyLocally(
+        cart,
         nextProfile.diet,
         nextProfile.allergens,
       );
@@ -162,6 +175,7 @@ export default function App() {
     await logout();
     setUser(null);
     setCart(EMPTY_CART);
+    setOrders([]);
     setCartOpen(false);
     setActiveTab('home');
   };
@@ -190,7 +204,9 @@ export default function App() {
 
   const handlePlaceOrder = async () => {
     if (!user) return;
-    const result = await createOrdersFromCart(user);
+    const result = await createOrdersFromCart(user, {
+      confirmHighValue: cart.requiresDoubleConfirm,
+    });
     if (result.conflicts && result.conflicts.length > 0) {
       setPendingConflict({
         kind: 'profile',
@@ -226,20 +242,33 @@ export default function App() {
 
   const handleReorder = async (order: OrderRecord) => {
     if (!user) return;
-    const menu = await getRestaurantMenu(order.restaurantId);
+    let menu;
+    try {
+      menu = await getRestaurantMenu(order.restaurantId);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : `${order.restaurantName} is unavailable in your city.`,
+      );
+      return;
+    }
     if (!menu.restaurant || !menu.restaurant.is_open) {
       showToast(`${order.restaurantName} is currently closed and cannot take orders.`);
       return;
     }
 
-    const conflicts = await checkItemsSafety(
-      order.items.map((item) => item.dishId),
-      user.diet,
-      user.allergens,
-    );
-    const conflictIds = new Set(conflicts.map((c) => c.dishId));
+    const safeDishIds = new Set(menu.dishes.map((d) => d.id));
+    const conflicts: UnsafeDishConflict[] = order.items
+      .filter((item) => !safeDishIds.has(item.dishId))
+      .map((item) => ({
+        dishId: item.dishId,
+        dishName: item.name,
+        restaurantName: order.restaurantName,
+        reasons: ['Conflicts with your current diet or allergen rules'],
+      }));
     const safeDishEntries = order.items
-      .filter((item) => !conflictIds.has(item.dishId))
+      .filter((item) => safeDishIds.has(item.dishId))
       .map((item) => ({ dishId: item.dishId, quantity: item.quantity }));
 
     if (conflicts.length > 0) {
@@ -253,7 +282,10 @@ export default function App() {
     }
 
     for (const entry of safeDishEntries) {
-      await addCartItem(entry.dishId, entry.quantity, user);
+      const res = await addCartItem(entry.dishId, entry.quantity, user);
+      if (res.error) {
+        showToast(res.error);
+      }
     }
     await refreshCart(user);
     setCartOpen(true);
@@ -264,13 +296,12 @@ export default function App() {
     if (!pendingConflict || !user) return;
 
     if (pendingConflict.kind === 'profile') {
-      const saved = await updateMe(pendingConflict.nextProfile);
+      const saved = await updateMe({
+        ...pendingConflict.nextProfile,
+        removeConflicting: true,
+      });
       setUser(saved);
-      const updated = await removeCartItems(
-        pendingConflict.conflicts.map((c) => c.dishId),
-        saved,
-      );
-      setCart(updated);
+      await refreshCart(saved);
       setPendingConflict(null);
       showToast('Unsafe items removed and profile saved.');
       return;
@@ -414,7 +445,7 @@ export default function App() {
         <SafetyConflictModal
           title={
             pendingConflict.kind === 'profile'
-              ? 'Some cart items conflict with your profile'
+              ? 'You added a new restriction'
               : 'Some dishes in this order are unsafe'
           }
           description={

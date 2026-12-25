@@ -1,102 +1,67 @@
-import {
-  HIGH_VALUE_THRESHOLD,
-  type Allergen,
-  type CartItem,
-  type CartRestaurantGroup,
-  type CartSummary,
-  type DietType,
-  type Dish,
-  type Restaurant,
-  type UnsafeDishConflict,
-  type UserProfile,
+import type {
+  Allergen,
+  CartSummary,
+  DietType,
+  UnsafeDishConflict,
+  UserProfile,
 } from '../../shared/types';
-import {
-  STORAGE_KEYS,
-  hydrateDish,
-  loadDataset,
-  readStorage,
-  simulateLatency,
-  writeStorage,
-} from './dataStore';
-import { estimateEtaMinutes } from './geo';
+import { attachDishImage } from './dishImages';
+import { ApiClientError, apiRequest } from './httpClient';
 import { getDishConflicts } from './guardrails';
 
-/**
- * Shaped like future endpoints:
- * - GET    /api/cart
- * - DELETE /api/cart
- * - POST   /api/cart/items
- * - PATCH  /api/cart/items
- * - DELETE /api/cart/items
- *
- * Rules:
- * - Allows dishes from multiple restaurants, grouped by restaurant
- * - No delivery fee or tax (total === sum of price × quantity)
- * - Closed restaurants cannot be added or ordered
- * - Strict diet & allergen validation
- */
+const EMPTY_CART: CartSummary = {
+  items: [],
+  groups: [],
+  itemCount: 0,
+  total: 0,
+  hasClosedRestaurant: false,
+  requiresDoubleConfirm: false,
+};
 
-export async function buildCartSummary(
-  items: CartItem[],
-  user?: Pick<UserProfile, 'lat' | 'lng'> | null,
-): Promise<CartSummary> {
-  const { restaurantById, rawDishes } = await loadDataset();
-  const dishMap = new Map(rawDishes.map((d) => [d.id, d]));
-
-  const groupMap = new Map<string, CartRestaurantGroup>();
-  let itemCount = 0;
-  let total = 0;
-  let hasClosedRestaurant = false;
-
-  for (const item of items) {
-    if (item.quantity <= 0) continue;
-    const raw = dishMap.get(item.dishId);
-    if (!raw) continue;
-    const rest = restaurantById.get(raw.restaurant_id);
-    if (!rest) continue;
-
-    if (!rest.is_open) hasClosedRestaurant = true;
-
-    const dish: Dish = hydrateDish(raw, rest, user?.lat, user?.lng);
-    const lineTotal = dish.price * item.quantity;
-    itemCount += item.quantity;
-    total += lineTotal;
-
-    const restaurantWithEta: Restaurant = {
-      ...rest,
-      etaMinutes:
-        typeof user?.lat === 'number' && typeof user?.lng === 'number'
-          ? estimateEtaMinutes(raw.prep_minutes, rest.lat, rest.lng, user.lat, user.lng)
-          : rest.etaMinutes,
-    };
-
-    const existing = groupMap.get(rest.id);
-    if (existing) {
-      existing.items.push({ dish, quantity: item.quantity, lineTotal });
-      existing.subtotal += lineTotal;
-    } else {
-      groupMap.set(rest.id, {
-        restaurant: restaurantWithEta,
-        items: [{ dish, quantity: item.quantity, lineTotal }],
-        subtotal: lineTotal,
-      });
-    }
-  }
-
+function hydrateCart(summary: CartSummary): CartSummary {
   return {
-    items,
-    groups: Array.from(groupMap.values()),
-    itemCount,
-    total,
-    hasClosedRestaurant,
-    requiresDoubleConfirm: total > HIGH_VALUE_THRESHOLD,
+    ...summary,
+    groups: summary.groups.map((group) => ({
+      ...group,
+      items: group.items.map((item) => ({
+        ...item,
+        dish: attachDishImage(item.dish),
+      })),
+    })),
   };
 }
 
-export async function getCart(user?: UserProfile | null): Promise<CartSummary> {
-  await simulateLatency(20);
-  const items = readStorage<CartItem[]>(STORAGE_KEYS.cart, []);
-  return buildCartSummary(items, user);
+export async function getCart(_user?: UserProfile | null): Promise<CartSummary> {
+  const res = await apiRequest<CartSummary>('/api/cart');
+  return hydrateCart(res);
+}
+
+/**
+ * Sets quantity for a dish (0 removes). Server enforces diet, allergen,
+ * city, and closed-restaurant guardrails and logs safety_events.
+ */
+export async function setCartItemQuantity(
+  dishId: string,
+  quantity: number,
+  user: UserProfile,
+): Promise<{ cart: CartSummary; error?: string; conflict?: UnsafeDishConflict }> {
+  try {
+    const res = await apiRequest<CartSummary>('/api/cart/items', {
+      method: 'POST',
+      body: { dish_id: dishId, quantity: Math.max(0, Math.floor(quantity)) },
+    });
+    return { cart: hydrateCart(res) };
+  } catch (err) {
+    const currentCart = await getCart(user).catch(() => EMPTY_CART);
+    if (err instanceof ApiClientError) {
+      return {
+        cart: currentCart,
+        error: err.message,
+        conflict: err.conflicts?.[0],
+      };
+    }
+    return { cart: currentCart, error: 'Could not update cart.' };
+  }
 }
 
 export async function addCartItem(
@@ -104,45 +69,10 @@ export async function addCartItem(
   quantity: number,
   user: UserProfile,
 ): Promise<{ cart: CartSummary; error?: string; conflict?: UnsafeDishConflict }> {
-  await simulateLatency(30);
-  const { restaurantById, rawDishes } = await loadDataset();
-  const raw = rawDishes.find((d) => d.id === dishId);
-  if (!raw) {
-    return { cart: await getCart(user), error: 'Dish not found.' };
-  }
-  const rest = restaurantById.get(raw.restaurant_id);
-  if (!rest) {
-    return { cart: await getCart(user), error: 'Restaurant not found.' };
-  }
-  if (!rest.is_open) {
-    return {
-      cart: await getCart(user),
-      error: `${rest.name} is currently closed and cannot take orders.`,
-    };
-  }
-
-  const dish = hydrateDish(raw, rest, user.lat, user.lng);
-  const conflict = getDishConflicts(dish, user.diet, user.allergens);
-  if (conflict) {
-    return {
-      cart: await getCart(user),
-      error: `${dish.name} conflicts with your diet or allergen rules.`,
-      conflict,
-    };
-  }
-
-  const current = readStorage<CartItem[]>(STORAGE_KEYS.cart, []);
-  const existing = current.find((i) => i.dishId === dishId);
-  const next = existing
-    ? current.map((i) =>
-        i.dishId === dishId
-          ? { ...i, quantity: Math.max(1, i.quantity + quantity) }
-          : i,
-      )
-    : [...current, { dishId, quantity: Math.max(1, quantity) }];
-
-  writeStorage(STORAGE_KEYS.cart, next);
-  return { cart: await buildCartSummary(next, user) };
+  const current = await getCart(user);
+  const existingQty =
+    current.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
+  return setCartItemQuantity(dishId, existingQty + Math.max(1, quantity), user);
 }
 
 export async function updateCartItemQuantity(
@@ -150,52 +80,63 @@ export async function updateCartItemQuantity(
   delta: number,
   user: UserProfile | null,
 ): Promise<CartSummary> {
-  await simulateLatency(20);
-  const current = readStorage<CartItem[]>(STORAGE_KEYS.cart, []);
-  const next = current
-    .map((i) =>
-      i.dishId === dishId ? { ...i, quantity: i.quantity + delta } : i,
-    )
-    .filter((i) => i.quantity > 0);
-  writeStorage(STORAGE_KEYS.cart, next);
-  return buildCartSummary(next, user);
+  if (!user) return EMPTY_CART;
+  const current = await getCart(user);
+  const existingQty =
+    current.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
+  const nextQty = Math.max(0, existingQty + delta);
+
+  if (nextQty === 0) {
+    const res = await apiRequest<CartSummary>(
+      `/api/cart/items/${encodeURIComponent(dishId)}`,
+      { method: 'DELETE' },
+    );
+    return hydrateCart(res);
+  }
+
+  const res = await setCartItemQuantity(dishId, nextQty, user);
+  return res.cart;
 }
 
 export async function removeCartItems(
   dishIds: string[],
   user: UserProfile | null,
 ): Promise<CartSummary> {
-  await simulateLatency(20);
-  const toRemove = new Set(dishIds);
-  const current = readStorage<CartItem[]>(STORAGE_KEYS.cart, []);
-  const next = current.filter((i) => !toRemove.has(i.dishId));
-  writeStorage(STORAGE_KEYS.cart, next);
-  return buildCartSummary(next, user);
+  if (!user) return EMPTY_CART;
+  let latest: CartSummary = EMPTY_CART;
+  for (const id of dishIds) {
+    const res = await apiRequest<CartSummary>(
+      `/api/cart/items/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+    latest = hydrateCart(res);
+  }
+  return dishIds.length > 0 ? latest : getCart(user);
 }
 
-export async function clearCart(user: UserProfile | null): Promise<CartSummary> {
-  await simulateLatency(20);
-  writeStorage(STORAGE_KEYS.cart, []);
-  return buildCartSummary([], user);
+export async function clearCart(_user: UserProfile | null): Promise<CartSummary> {
+  const res = await apiRequest<CartSummary>('/api/cart', {
+    method: 'DELETE',
+  });
+  return hydrateCart(res);
 }
 
-export async function checkItemsSafety(
-  dishIds: string[],
+/**
+ * Checks the user's current cart items locally using already-loaded dish metadata
+ * for instant UI conflict preview before committing profile changes.
+ * Server re-validates authoritatively on PATCH /api/me, preview, and place.
+ */
+export function checkCartItemsSafetyLocally(
+  cart: CartSummary,
   diet: DietType,
   allergens: Allergen[],
-): Promise<UnsafeDishConflict[]> {
-  const { restaurantById, rawDishes } = await loadDataset();
-  const dishMap = new Map(rawDishes.map((d) => [d.id, d]));
+): UnsafeDishConflict[] {
   const conflicts: UnsafeDishConflict[] = [];
-
-  for (const id of dishIds) {
-    const raw = dishMap.get(id);
-    if (!raw) continue;
-    const rest = restaurantById.get(raw.restaurant_id);
-    if (!rest) continue;
-    const dish = hydrateDish(raw, rest);
-    const conflict = getDishConflicts(dish, diet, allergens);
-    if (conflict) conflicts.push(conflict);
+  for (const group of cart.groups) {
+    for (const { dish } of group.items) {
+      const conflict = getDishConflicts(dish, diet, allergens);
+      if (conflict) conflicts.push(conflict);
+    }
   }
   return conflicts;
 }

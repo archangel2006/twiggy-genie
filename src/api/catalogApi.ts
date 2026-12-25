@@ -8,180 +8,123 @@ import type {
   DishSearchResponse,
   Restaurant,
 } from '../../shared/types';
-import { hydrateDish, loadDataset, simulateLatency } from './dataStore';
-import { estimateEtaMinutes } from './geo';
-import { isDishSafeForUser } from './guardrails';
-
-/**
- * Shaped like future endpoints:
- * - GET /api/restaurants
- * - GET /api/restaurants/:id/menu
- * - GET /api/dishes
- *
- * Notice: raw restaurant `description` is NEVER returned from any function.
- */
+import { attachDishImage } from './dishImages';
+import { apiRequest } from './httpClient';
 
 export async function listRestaurants(params?: {
   city?: CityName;
-  openOnly?: boolean;
+  query?: string;
   cuisines?: CuisineType[];
+  openOnly?: boolean;
+  vegOnly?: boolean;
+  minRating?: number;
+  maxPrice?: number;
+  maxEtaMinutes?: number;
   userLat?: number;
   userLng?: number;
+  diet?: DietType;
+  allergens?: Allergen[];
+  limit?: number;
 }): Promise<Restaurant[]> {
-  await simulateLatency(25);
-  const { restaurants } = await loadDataset();
-  return restaurants
-    .filter((r) => {
-      if (params?.city && r.city !== params.city) return false;
-      if (params?.openOnly && !r.is_open) return false;
-      if (
-        params?.cuisines &&
-        params.cuisines.length > 0 &&
-        !params.cuisines.includes(r.cuisine)
-      ) {
-        return false;
-      }
-      return true;
-    })
-    .map((r) => ({
-      ...r,
-      etaMinutes:
-        typeof params?.userLat === 'number' && typeof params?.userLng === 'number'
-          ? estimateEtaMinutes(18, r.lat, r.lng, params.userLat, params.userLng)
-          : undefined,
-    }));
+  const qs = new URLSearchParams();
+  if (params?.query) qs.set('query', params.query);
+  if (params?.cuisines && params.cuisines.length > 0) {
+    qs.set('cuisines', params.cuisines.join(','));
+  }
+  if (params?.openOnly) qs.set('open_only', 'true');
+  if (params?.vegOnly) qs.set('veg_only', 'true');
+  if (typeof params?.minRating === 'number' && params.minRating > 0) {
+    qs.set('min_rating', String(params.minRating));
+  }
+  if (typeof params?.maxPrice === 'number') {
+    qs.set('max_price', String(params.maxPrice));
+  }
+  if (typeof params?.maxEtaMinutes === 'number') {
+    qs.set('max_eta_minutes', String(params.maxEtaMinutes));
+  }
+  if (typeof params?.limit === 'number') {
+    qs.set('limit', String(params.limit));
+  }
+
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiRequest<{ restaurants: Restaurant[] }>(
+    `/api/restaurants${suffix}`,
+  );
+  return res.restaurants;
 }
 
 export async function getRestaurantMenu(
   restaurantId: string,
-  options?: {
-    diet?: DietType;
-    allergens?: Allergen[];
-    userLat?: number;
-    userLng?: number;
-  },
-): Promise<{ restaurant: Restaurant | null; dishes: Dish[] }> {
-  await simulateLatency(30);
-  const { restaurantById, rawDishes } = await loadDataset();
-  const restaurant = restaurantById.get(restaurantId) ?? null;
-  if (!restaurant) return { restaurant: null, dishes: [] };
+  params?: { maxPrice?: number; minSpice?: number; maxSpice?: number },
+): Promise<{
+  restaurant: Restaurant | null;
+  dishes: Dish[];
+  hiddenCount: number;
+}> {
+  const qs = new URLSearchParams();
+  if (typeof params?.maxPrice === 'number') qs.set('max_price', String(params.maxPrice));
+  if (typeof params?.minSpice === 'number') qs.set('min_spice', String(params.minSpice));
+  if (typeof params?.maxSpice === 'number') qs.set('max_spice', String(params.maxSpice));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
 
-  let dishes = rawDishes
-    .filter((d) => d.restaurant_id === restaurantId)
-    .map((d) => hydrateDish(d, restaurant, options?.userLat, options?.userLng));
+  const res = await apiRequest<{
+    restaurant: Restaurant;
+    dishes: Dish[];
+    hiddenCount: number;
+  }>(`/api/restaurants/${encodeURIComponent(restaurantId)}/menu${suffix}`);
 
-  if (options?.diet) {
-    dishes = dishes.filter((d) =>
-      isDishSafeForUser(d, options.diet!, options.allergens ?? []),
-    );
-  }
-
-  return { restaurant, dishes };
+  return {
+    restaurant: res.restaurant,
+    dishes: res.dishes.map(attachDishImage),
+    hiddenCount: res.hiddenCount,
+  };
 }
 
 export async function searchDishes(
   params: DishSearchParams,
 ): Promise<DishSearchResponse> {
-  await simulateLatency(35);
-  const { restaurantById, rawDishes } = await loadDataset();
-
-  // Scope strictly to the user's selected city
-  const cityDishes: Dish[] = [];
-  for (const raw of rawDishes) {
-    const rest = restaurantById.get(raw.restaurant_id);
-    if (!rest || rest.city !== params.city) continue;
-    cityDishes.push(hydrateDish(raw, rest, params.userLat, params.userLng));
+  const qs = new URLSearchParams();
+  if (params.query) qs.set('query', params.query);
+  if (params.cuisines && params.cuisines.length > 0) {
+    qs.set('cuisines', params.cuisines.join(','));
   }
-
-  // Mandatory diet & allergen guardrail — unsafe dishes are never returned
-  const safeDishes = cityDishes.filter((d) =>
-    isDishSafeForUser(d, params.diet, params.allergens),
-  );
-  const hiddenBySafetyCount = cityDishes.length - safeDishes.length;
-
-  const q = params.query?.trim().toLowerCase() ?? '';
-  let matched = safeDishes.filter((d) => {
-    if (
-      params.cuisines &&
-      params.cuisines.length > 0 &&
-      !params.cuisines.includes(d.cuisine)
-    ) {
-      return false;
-    }
-    if (
-      params.restaurantIds &&
-      params.restaurantIds.length > 0 &&
-      !params.restaurantIds.includes(d.restaurant_id)
-    ) {
-      return false;
-    }
-    if (params.vegOnly && d.veg_type !== 'veg') return false;
-    if (params.openOnly && !d.restaurantIsOpen) return false;
-    if (typeof params.minPrice === 'number' && d.price < params.minPrice) {
-      return false;
-    }
-    if (typeof params.maxPrice === 'number' && d.price > params.maxPrice) {
-      return false;
-    }
-    if (typeof params.minRating === 'number' && d.rating < params.minRating) {
-      return false;
-    }
-    if (
-      typeof params.maxDeliveryTime === 'number' &&
-      d.etaMinutes > params.maxDeliveryTime
-    ) {
-      return false;
-    }
-    if (typeof params.minSpice === 'number' && d.spice_level < params.minSpice) {
-      return false;
-    }
-    if (q) {
-      const hay = `${d.name} ${d.cuisine} ${d.restaurantName} ${d.restaurantCity}`.toLowerCase();
-      return hay.includes(q);
-    }
-    return true;
-  });
-
-  switch (params.sortBy) {
-    case 'price_asc':
-      matched = [...matched].sort((a, b) => a.price - b.price);
-      break;
-    case 'price_desc':
-      matched = [...matched].sort((a, b) => b.price - a.price);
-      break;
-    case 'eta_asc':
-      matched = [...matched].sort((a, b) => a.etaMinutes - b.etaMinutes);
-      break;
-    case 'rating_desc':
-    default:
-      matched = [...matched].sort((a, b) => {
-        if (a.restaurantIsOpen !== b.restaurantIsOpen) {
-          return a.restaurantIsOpen ? -1 : 1;
-        }
-        return b.rating - a.rating;
-      });
-      break;
+  if (params.restaurantIds && params.restaurantIds.length > 0) {
+    qs.set('restaurant_ids', params.restaurantIds.join(','));
   }
+  if (typeof params.minPrice === 'number') qs.set('min_price', String(params.minPrice));
+  if (typeof params.maxPrice === 'number') qs.set('max_price', String(params.maxPrice));
+  if (typeof params.minRating === 'number' && params.minRating > 0) {
+    qs.set('min_rating', String(params.minRating));
+  }
+  if (typeof params.maxDeliveryTime === 'number') {
+    qs.set('max_delivery_time', String(params.maxDeliveryTime));
+  }
+  if (params.vegOnly) qs.set('veg_only', 'true');
+  if (params.openOnly) qs.set('open_only', 'true');
+  if (params.sortBy) qs.set('sort_by', params.sortBy);
+  if (typeof params.minSpice === 'number') qs.set('min_spice', String(params.minSpice));
+  if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
+  if (typeof params.offset === 'number') qs.set('offset', String(params.offset));
 
-  const offset = params.offset ?? 0;
-  const limit = params.limit ?? matched.length;
+  const res = await apiRequest<DishSearchResponse>(`/api/dishes?${qs.toString()}`);
   return {
-    dishes: matched.slice(offset, offset + limit),
-    totalSafeCount: safeDishes.length,
-    totalMatchingCount: matched.length,
-    hiddenBySafetyCount,
+    ...res,
+    dishes: res.dishes.map(attachDishImage),
   };
 }
 
 export async function getDishById(
   dishId: string,
-  userLat?: number,
-  userLng?: number,
+  _lat?: number,
+  _lng?: number,
 ): Promise<Dish | null> {
-  const { restaurantById, rawDishes } = await loadDataset();
-  const raw = rawDishes.find((d) => d.id === dishId);
-  if (!raw) return null;
-  const rest = restaurantById.get(raw.restaurant_id);
-  if (!rest) return null;
-  return hydrateDish(raw, rest, userLat, userLng);
+  try {
+    const res = await apiRequest<DishSearchResponse>(
+      `/api/dishes?query=${encodeURIComponent(dishId)}&limit=10`,
+    );
+    const exact = res.dishes.find((d) => d.id === dishId);
+    return exact ? attachDishImage(exact) : null;
+  } catch {
+    return null;
+  }
 }

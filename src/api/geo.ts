@@ -75,8 +75,8 @@ export function haversineKm(
 }
 
 /**
- * Dataset formula from data/README.md:
- * Delivery ETA = prep_minutes + travel time from restaurant lat/lng to user address.
+ * Exact ETA formula from ARCHITECTURE.md §5:
+ * prep_minutes + ceil(distance_km / 20 * 60)
  */
 export function estimateEtaMinutes(
   prepMinutes: number,
@@ -86,7 +86,5 @@ export function estimateEtaMinutes(
   userLng: number,
 ): number {
   const km = haversineKm(restLat, restLng, userLat, userLng);
-  // Assume ~22 km/h average urban delivery speed + 4 min pickup/handoff
-  const travelMins = Math.round(km * 2.7 + 4);
-  return Math.max(prepMinutes + 6, prepMinutes + Math.min(travelMins, 45));
+  return prepMinutes + Math.ceil((km / 20) * 60);
 }

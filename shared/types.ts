@@ -326,3 +326,89 @@ export interface DishSearchResponse {
   totalMatchingCount: number;
   hiddenBySafetyCount: number;
 }
+
+export type CanonicalOrderStatus =
+  | 'PLACED'
+  | 'ACCEPTED'
+  | 'PREPARING'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'CANCELLED';
+
+export type ApiErrorCode =
+  | 'ALLERGEN_VIOLATION'
+  | 'DIET_VIOLATION'
+  | 'RESTAURANT_CLOSED'
+  | 'WRONG_CITY'
+  | 'CART_BLOCKED'
+  | 'EMPTY_CART'
+  | 'OVER_BUDGET'
+  | 'CONFIRMATION_INVALID'
+  | 'HIGH_VALUE_UNCONFIRMED'
+  | 'CANNOT_CANCEL'
+  | 'NOT_FOUND'
+  | 'UNAUTHORIZED'
+  | 'VALIDATION_ERROR'
+  | 'CONFLICT';
+
+export type SafetyEventAction = 'blocked' | 'removed' | 'profile_changed';
+export type SafetyEventSource = 'web' | 'genie' | 'mcp';
+
+export interface SafetyEvent {
+  id: string;
+  userId: string;
+  createdAt: string;
+  dishId: string | null;
+  dishName?: string | null;
+  reason: string;
+  action: SafetyEventAction;
+  source: SafetyEventSource;
+}
+
+export interface ApiErrorPayload {
+  error_code: ApiErrorCode;
+  message: string;
+  alternatives?: {
+    id: string;
+    name: string;
+    restaurant_id: string;
+    restaurant_name: string;
+    price: number;
+    spice_level: number;
+    veg_type: VegType;
+    jain_friendly: boolean;
+    eta_minutes: number;
+  }[];
+  conflicts?: UnsafeDishConflict[];
+}
+
+export interface PreviewOrderResponse {
+  confirmation_id: string;
+  expires_at: string;
+  items: {
+    dish_id: string;
+    restaurant_id: string;
+    restaurant_name: string;
+    name: string;
+    price: number;
+    quantity: number;
+    line_total: number;
+    eta_minutes: number;
+  }[];
+  groups: CartRestaurantGroup[];
+  itemCount: number;
+  total: number;
+  eta: number;
+  hasClosedRestaurant: boolean;
+  requires_high_value_confirmation: boolean;
+  requiresDoubleConfirm: boolean;
+  overBudgetBy: number;
+  conflicts: UnsafeDishConflict[];
+}
+
+export interface OrderTimelineStep {
+  status: Exclude<CanonicalOrderStatus, 'CANCELLED'>;
+  at: string;
+  reached: boolean;
+}
+
