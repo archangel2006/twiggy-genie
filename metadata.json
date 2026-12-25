@@ -1,0 +1,6 @@
+{
+  "name": "Genie by Twiggy",
+  "description": "Classic food delivery across Bengaluru with dietary filtering, allergen safety, and guided chat ordering.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
