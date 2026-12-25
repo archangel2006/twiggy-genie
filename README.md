@@ -57,6 +57,7 @@ twiggy-genie/
 │   ├── restaurants.json           # 120 restaurants across 6 cities (R001–R120)
 │   ├── dishes.json                # 3,000 dishes, 25 per restaurant (D0001–D3000)
 │   ├── intents.json               # 40 evaluation intents
+│   ├── assets/                    # Food photography mapped to dataset dishes
 │   └── README.md
 ├── shared/
 │   └── types.ts                   # Shared TypeScript types (frontend + future backend)
@@ -64,7 +65,6 @@ twiggy-genie/
     ├── main.tsx
     ├── App.tsx
     ├── index.css
-    ├── assets/images/             # Generated editorial dish photography
     ├── api/                       # Endpoint-shaped async data & guardrail layer
     │   ├── index.ts
     │   ├── dataStore.ts           # Loads data/*.json & strips restaurant descriptions

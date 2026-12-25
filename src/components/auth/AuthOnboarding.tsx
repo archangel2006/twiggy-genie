@@ -17,6 +17,7 @@ import {
   signup,
   updateMe,
 } from '../../api';
+import biryaniImg from '../../../data/assets/biryani.jpg';
 import { DishImage } from '../layout/DishImage';
 
 interface AuthOnboardingProps {
@@ -175,7 +176,7 @@ export function AuthOnboarding({
       <aside className="hidden lg:flex lg:w-[44%] xl:w-[46%] relative flex-col justify-between bg-[#1a1816] text-white p-12 overflow-hidden">
         <div className="absolute inset-0">
           <DishImage
-            src="/src/assets/images/dish_biryani_1798186820574.jpg"
+            src={biryaniImg}
             alt="Aromatic dum biryani"
             className="w-full h-full opacity-55"
           />
