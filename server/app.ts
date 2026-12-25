@@ -4,6 +4,7 @@ import express, {
   type Response,
 } from 'express';
 import type { DbClient } from './db/client.ts';
+import { createMcpRouter } from './mcp/router.ts';
 import { createAuthRouter } from './routes/authRoutes.ts';
 import { createCartRouter } from './routes/cartRoutes.ts';
 import { createCatalogRouter } from './routes/catalogRoutes.ts';
@@ -29,6 +30,7 @@ export function createApp(db: DbClient) {
   app.use(createCatalogRouter(db));
   app.use(createCartRouter(db));
   app.use(createOrdersRouter(db));
+  app.use(createMcpRouter(db));
 
   // Unknown API route handler
   app.use('/api', (_req, res) => {
