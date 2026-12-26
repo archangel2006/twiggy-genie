@@ -3,11 +3,18 @@ import path from 'path';
 
 dotenv.config();
 
+const rawPort =
+  process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT
+    ? process.env.DEFAULT_APP_PORT || '3000'
+    : process.env.PORT || '3000';
+
 export const config = {
-  port: Number(process.env.PORT || 3000),
+  port: Number(rawPort),
   nodeEnv: process.env.NODE_ENV || 'development',
   databaseUrl: process.env.DATABASE_URL?.trim() || '',
   testDatabaseUrl: process.env.TEST_DATABASE_URL?.trim() || '',
+  geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
+  geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
   tokenTtlDays: Math.max(1, Number(process.env.TOKEN_TTL_DAYS || 30)),
   previewTtlMinutes: 10,
   highValueThreshold: 2000,

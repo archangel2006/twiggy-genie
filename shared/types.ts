@@ -206,11 +206,23 @@ export interface ChatMessage {
   isStreaming?: boolean;
 }
 
+export interface ChatConfirmPayload {
+  confirmationId: string;
+  total: number;
+  eta: number;
+  itemCount: number;
+  requiresHighValueConfirmation: boolean;
+  state: Exclude<ChatOrderConfirmState, 'none'>;
+  expiresAt?: string;
+}
+
 export interface ChatThread {
   id: string;
   title: string;
   updatedAt: string;
   messages: ChatMessage[];
+  pendingConfirmation?: ChatConfirmPayload | null;
+  lastOrderId?: string | null;
 }
 
 export type ChatOrderConfirmState =
@@ -221,6 +233,10 @@ export type ChatOrderConfirmState =
 export type ChatStreamEvent =
   | { type: 'tool'; toolCall: ToolCallLog }
   | { type: 'delta'; text: string }
+  | { type: 'text_reset' }
+  | { type: 'cart'; cartChanged: true }
+  | { type: 'confirm'; confirm: ChatConfirmPayload }
+  | { type: 'error'; errorCode: string; message: string }
   | {
       type: 'done';
       dishIds: string[];
@@ -230,6 +246,9 @@ export type ChatStreamEvent =
       cartChanged?: boolean;
       orderPlacedIds?: string[];
       threadTitle?: string;
+      chatId?: string;
+      confirm?: ChatConfirmPayload | null;
+      model?: string;
     };
 
 export const HIGH_VALUE_THRESHOLD = 2000;
@@ -349,7 +368,10 @@ export type ApiErrorCode =
   | 'NOT_FOUND'
   | 'UNAUTHORIZED'
   | 'VALIDATION_ERROR'
-  | 'CONFLICT';
+  | 'CONFLICT'
+  | 'GEMINI_KEY_MISSING'
+  | 'MODEL_RATE_LIMIT'
+  | 'MODEL_ERROR';
 
 export type SafetyEventAction = 'blocked' | 'removed' | 'profile_changed';
 export type SafetyEventSource = 'web' | 'genie' | 'mcp';

@@ -3,15 +3,23 @@ import express, {
   type Request,
   type Response,
 } from 'express';
+import type { GenieModelClient } from './agent/genieAgent.ts';
+import { config } from './config.ts';
 import type { DbClient } from './db/client.ts';
 import { createMcpRouter } from './mcp/router.ts';
 import { createAuthRouter } from './routes/authRoutes.ts';
 import { createCartRouter } from './routes/cartRoutes.ts';
 import { createCatalogRouter } from './routes/catalogRoutes.ts';
+import { createChatRouter } from './routes/chatRoutes.ts';
 import { createOrdersRouter } from './routes/ordersRoutes.ts';
 import { ServiceError } from './services/errors.ts';
 
-export function createApp(db: DbClient) {
+export interface CreateAppOptions {
+  getMcpBaseUrl?: () => string;
+  modelClientOverride?: GenieModelClient;
+}
+
+export function createApp(db: DbClient, options?: CreateAppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -30,6 +38,13 @@ export function createApp(db: DbClient) {
   app.use(createCatalogRouter(db));
   app.use(createCartRouter(db));
   app.use(createOrdersRouter(db));
+  app.use(
+    createChatRouter(db, {
+      getMcpBaseUrl:
+        options?.getMcpBaseUrl ?? (() => `http://127.0.0.1:${config.port}`),
+      modelClientOverride: options?.modelClientOverride,
+    }),
+  );
   app.use(createMcpRouter(db));
 
   // Unknown API route handler

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CartSummary,
   ChatThread,
@@ -67,6 +67,7 @@ export default function App() {
   const [cartOpen, setCartOpen] = useState(false);
   const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const lastOrderStatusRef = useRef<Map<string, string>>(new Map());
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -83,19 +84,24 @@ export default function App() {
     let active = true;
     async function bootstrap() {
       const me = await getMe();
-      const chatData = await listChats();
       if (!active) return;
       setUser(me);
-      setThreads(chatData);
-      setActiveThreadId(chatData[0]?.id ?? '');
       if (me) {
-        const [cartData, orderData] = await Promise.all([
+        const [cartData, orderData, chatData] = await Promise.all([
           getCart(me).catch(() => EMPTY_CART),
           listOrders().catch(() => []),
+          listChats().catch(() => []),
         ]);
         if (!active) return;
+        let resolvedChats = chatData;
+        if (resolvedChats.length === 0) {
+          const fresh = await createChat('Order ideas').catch(() => null);
+          resolvedChats = fresh ? [fresh] : [];
+        }
         setCart(cartData);
         setOrders(orderData);
+        setThreads(resolvedChats);
+        setActiveThreadId(resolvedChats[0]?.id ?? '');
       }
       setBooting(false);
     }
@@ -125,8 +131,47 @@ export default function App() {
 
   useEffect(() => {
     if (!user || !hasLiveOrders) return;
-    const unsubscribe = subscribeOrderStream(() => {
+    const statusLabel: Record<string, string> = {
+      PLACED: 'Placed',
+      ACCEPTED: 'Accepted',
+      PREPARING: 'Preparing',
+      OUT_FOR_DELIVERY: 'Out for delivery',
+      DELIVERED: 'Delivered',
+      CANCELLED: 'Cancelled',
+    };
+    const unsubscribe = subscribeOrderStream((event) => {
       void refreshOrders();
+      const prev = lastOrderStatusRef.current.get(event.order_id);
+      lastOrderStatusRef.current.set(event.order_id, event.status);
+      if (prev && prev !== event.status) {
+        const label = statusLabel[event.status] ?? event.status;
+        const msgText = `Order update: ${event.order_id} from ${event.restaurant_name} is now ${label} (ETA ${event.eta_minutes} min).`;
+        showToast(msgText);
+        setThreads((current) => {
+          if (current.length === 0) return current;
+          const targetId = activeThreadId || current[0].id;
+          return current.map((t) =>
+            t.id === targetId
+              ? {
+                  ...t,
+                  updatedAt: 'Just now',
+                  messages: [
+                    ...t.messages,
+                    {
+                      id: `live-${event.order_id}-${event.status}-${Date.now()}`,
+                      role: 'assistant',
+                      text: msgText,
+                      timestamp: new Date().toLocaleTimeString('en-IN', {
+                        hour: 'numeric',
+                        minute: '2-digit',
+                      }),
+                    },
+                  ],
+                }
+              : t,
+          );
+        });
+      }
     });
     const timer = window.setInterval(() => {
       void refreshOrders();
@@ -135,16 +180,24 @@ export default function App() {
       unsubscribe();
       window.clearInterval(timer);
     };
-  }, [user, hasLiveOrders, refreshOrders]);
+  }, [user, hasLiveOrders, refreshOrders, activeThreadId, showToast]);
 
   const handleAuthComplete = async (completedUser: UserProfile) => {
     setUser(completedUser);
-    const [updatedCart, orderData] = await Promise.all([
+    const [updatedCart, orderData, chatData] = await Promise.all([
       getCart(completedUser).catch(() => EMPTY_CART),
       listOrders().catch(() => []),
+      listChats().catch(() => []),
     ]);
+    let resolvedChats = chatData;
+    if (resolvedChats.length === 0) {
+      const fresh = await createChat('Order ideas').catch(() => null);
+      resolvedChats = fresh ? [fresh] : [];
+    }
     setCart(updatedCart);
     setOrders(orderData);
+    setThreads(resolvedChats);
+    setActiveThreadId(resolvedChats[0]?.id ?? '');
     setActiveTab('home');
   };
 
@@ -176,6 +229,9 @@ export default function App() {
     setUser(null);
     setCart(EMPTY_CART);
     setOrders([]);
+    setThreads([]);
+    setActiveThreadId('');
+    lastOrderStatusRef.current.clear();
     setCartOpen(false);
     setActiveTab('home');
   };

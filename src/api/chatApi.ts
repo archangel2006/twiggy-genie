@@ -1,66 +1,61 @@
 import type {
+  ChatConfirmPayload,
   ChatMessage,
   ChatOrderConfirmState,
   ChatStreamEvent,
   ChatThread,
+  ToolCallLog,
   UserProfile,
 } from '../../shared/types';
-
-/**
- * Phase 1 placeholder for chat API.
- * Real Genie agent + MCP tool loop (POST /api/chat, GET/POST /api/chats) is built in Phase 2.
- * No mock dataset is imported or used here.
- */
-
-function createThreadObject(title = 'New conversation'): ChatThread {
-  return {
-    id: `thread-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    title,
-    updatedAt: 'Just now',
-    messages: [],
-  };
-}
-
-let inMemoryThreads: ChatThread[] = [createThreadObject('Order ideas')];
+import { apiRequest, getAuthToken } from './httpClient';
 
 export async function listChats(): Promise<ChatThread[]> {
-  return [...inMemoryThreads];
+  const res = await apiRequest<{ chats: ChatThread[] }>('/api/chats');
+  return res.chats;
 }
 
 export async function createChat(title = 'New conversation'): Promise<ChatThread> {
-  const fresh = createThreadObject(title);
-  inMemoryThreads = [fresh, ...inMemoryThreads];
-  return fresh;
+  const res = await apiRequest<{ chat: ChatThread }>('/api/chats', {
+    method: 'POST',
+    body: { title },
+  });
+  return res.chat;
 }
 
 export async function getChat(threadId: string): Promise<ChatThread | null> {
-  return inMemoryThreads.find((c) => c.id === threadId) ?? null;
+  try {
+    const res = await apiRequest<{ chat: ChatThread }>(
+      `/api/chats/${encodeURIComponent(threadId)}`,
+    );
+    return res.chat;
+  } catch {
+    return null;
+  }
 }
 
 export async function deleteChat(threadId: string): Promise<ChatThread[]> {
-  inMemoryThreads = inMemoryThreads.filter((c) => c.id !== threadId);
-  if (inMemoryThreads.length === 0) {
-    inMemoryThreads = [createThreadObject('New conversation')];
+  await apiRequest<{ ok: boolean }>(
+    `/api/chats/${encodeURIComponent(threadId)}`,
+    { method: 'DELETE' },
+  );
+  const remaining = await listChats();
+  if (remaining.length === 0) {
+    const fresh = await createChat('New conversation');
+    return [fresh];
   }
-  return [...inMemoryThreads];
+  return remaining;
 }
 
+/**
+ * Messages are persisted server-side by POST /api/chat.
+ * Kept for compatibility with ChatView state refresh.
+ */
 export async function saveChatMessages(
-  threadId: string,
-  messages: ChatMessage[],
-  nextTitle?: string,
+  _threadId: string,
+  _messages: ChatMessage[],
+  _nextTitle?: string,
 ): Promise<ChatThread[]> {
-  inMemoryThreads = inMemoryThreads.map((t) =>
-    t.id === threadId
-      ? {
-          ...t,
-          title: nextTitle ?? t.title,
-          updatedAt: 'Just now',
-          messages,
-        }
-      : t,
-  );
-  return [...inMemoryThreads];
+  return listChats();
 }
 
 export async function* streamChat(params: {
@@ -69,15 +64,142 @@ export async function* streamChat(params: {
   user: UserProfile;
   orderConfirm: ChatOrderConfirmState;
   isFirstMessage?: boolean;
+  confirmAction?: 'confirm' | 'cancel';
 }): AsyncGenerator<ChatStreamEvent, void, unknown> {
-  const text =
-    'Genie chat agent and MCP tools are scheduled for Phase 2. For now, browse, filter, manage your cart, and place or track orders using the Home, Cart, Orders, and Profile tabs — all backed by the live Phase 1 API and database.';
-  yield { type: 'delta', text };
-  yield {
-    type: 'done',
-    dishIds: [],
-    showCartPreview: false,
-    suggestedReplies: ['Show top dishes', 'Check my cart'],
-    nextOrderConfirm: params.orderConfirm,
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
   };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      chat_id: params.threadId,
+      message: params.message,
+      ...(params.confirmAction ? { confirm_action: params.confirmAction } : {}),
+    }),
+  });
+
+  if (!res.ok) {
+    let errorCode = 'MODEL_ERROR';
+    let message = `Chat request failed (HTTP ${res.status}).`;
+    try {
+      const json = (await res.json()) as {
+        error_code?: string;
+        message?: string;
+      };
+      if (json.error_code) errorCode = json.error_code;
+      if (json.message) message = json.message;
+    } catch {
+      // keep default message
+    }
+    yield { type: 'error', errorCode, message };
+    return;
+  }
+
+  if (!res.body) {
+    yield {
+      type: 'error',
+      errorCode: 'MODEL_ERROR',
+      message: 'Streaming response body was empty.',
+    };
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const toolCallsById = new Map<string, ToolCallLog>();
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() ?? '';
+
+    for (const frame of frames) {
+      if (!frame.trim() || frame.trim().startsWith(':')) continue;
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) continue;
+
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      if (eventName === 'tool_call') {
+        const id = String(data.id ?? `tc-${Date.now()}`);
+        const tc: ToolCallLog = {
+          id,
+          call: String(data.call ?? data.name ?? 'tool'),
+          result: 'Running…',
+          status: 'running',
+        };
+        toolCallsById.set(id, tc);
+        yield { type: 'tool', toolCall: tc };
+      } else if (eventName === 'tool_result') {
+        const tc = data.toolCall as ToolCallLog | undefined;
+        if (tc) {
+          toolCallsById.set(tc.id, tc);
+          yield { type: 'tool', toolCall: tc };
+        }
+      } else if (eventName === 'text') {
+        yield { type: 'delta', text: String(data.text ?? '') };
+      } else if (eventName === 'text_reset') {
+        yield { type: 'text_reset' };
+      } else if (eventName === 'cart') {
+        yield { type: 'cart', cartChanged: true };
+      } else if (eventName === 'confirm') {
+        yield {
+          type: 'confirm',
+          confirm: data as unknown as ChatConfirmPayload,
+        };
+      } else if (eventName === 'error') {
+        yield {
+          type: 'error',
+          errorCode: String(data.error_code ?? 'MODEL_ERROR'),
+          message: String(data.message ?? 'Genie encountered an error.'),
+        };
+      } else if (eventName === 'done') {
+        yield {
+          type: 'done',
+          chatId: typeof data.chatId === 'string' ? data.chatId : undefined,
+          dishIds: Array.isArray(data.dishIds)
+            ? (data.dishIds as string[])
+            : [],
+          showCartPreview: Boolean(data.showCartPreview),
+          suggestedReplies: Array.isArray(data.suggestedReplies)
+            ? (data.suggestedReplies as string[])
+            : [],
+          nextOrderConfirm:
+            (data.nextOrderConfirm as ChatOrderConfirmState) ?? 'none',
+          cartChanged: Boolean(data.cartChanged),
+          orderPlacedIds: Array.isArray(data.orderPlacedIds)
+            ? (data.orderPlacedIds as string[])
+            : undefined,
+          threadTitle:
+            typeof data.threadTitle === 'string' ? data.threadTitle : undefined,
+          confirm: (data.confirm as ChatConfirmPayload | null) ?? null,
+          model: typeof data.model === 'string' ? data.model : undefined,
+        };
+      }
+    }
+  }
 }

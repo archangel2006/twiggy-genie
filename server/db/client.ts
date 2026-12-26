@@ -22,20 +22,85 @@ export interface DbClient extends DbExecutor {
   close(): Promise<void>;
 }
 
+function buildPoolConfig(connectionString: string) {
+  const isLocal = (host: string) =>
+    host === 'localhost' || host === '127.0.0.1' || host === '::1';
+
+  // Standard valid URL fast-path (when there's no unencoded '#' inside userinfo)
+  try {
+    const parsed = new URL(connectionString);
+    const hasHashInAuthority = Boolean(parsed.hash && parsed.hash.includes('@'));
+    if (!hasHashInAuthority && parsed.hostname) {
+      return {
+        connectionString,
+        connectionTimeoutMillis: 15_000,
+        ssl: isLocal(parsed.hostname)
+          ? false
+          : { rejectUnauthorized: false },
+      };
+    }
+  } catch {
+    // Fall through to safe authority parser for unencoded password characters (e.g. '#', '@', '?')
+  }
+
+  const protoMatch = connectionString.match(/^postgres(?:ql)?:\/\/([\s\S]+)$/i);
+  if (!protoMatch) {
+    return {
+      connectionString,
+      connectionTimeoutMillis: 15_000,
+    };
+  }
+
+  const authorityAndRest = protoMatch[1];
+  const match = authorityAndRest.match(
+    /^([\s\S]+)@(\[[^\]]+\]|[^:/?#\s]+)(?::(\d+))?(?:\/([^?#\s]*))?(?:\?([^#\s]*))?$/,
+  );
+  if (!match) {
+    return {
+      connectionString,
+      connectionTimeoutMillis: 15_000,
+    };
+  }
+
+  const [, userinfo, rawHost, rawPort, rawDb, rawQuery] = match;
+  const host = rawHost.replace(/^\[|\]$/g, '');
+  const colonIdx = userinfo.indexOf(':');
+  const rawUser = colonIdx >= 0 ? userinfo.slice(0, colonIdx) : userinfo;
+  const rawPass = colonIdx >= 0 ? userinfo.slice(colonIdx + 1) : '';
+
+  const safeDecode = (val: string) => {
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  };
+
+  const params = new URLSearchParams(rawQuery ?? '');
+  const sslMode = params.get('sslmode')?.toLowerCase();
+  const ssl =
+    sslMode === 'disable' || isLocal(host)
+      ? false
+      : { rejectUnauthorized: false };
+
+  return {
+    user: safeDecode(rawUser),
+    password: safeDecode(rawPass),
+    host,
+    port: rawPort ? Number(rawPort) : 5432,
+    database: rawDb ? safeDecode(rawDb) : 'postgres',
+    connectionTimeoutMillis: 15_000,
+    ssl,
+  };
+}
+
 /**
  * Wraps pg.Pool (Supabase / Neon Postgres) OR embedded PGlite (PostgreSQL WASM)
  * when DATABASE_URL is not configured. Both execute real PostgreSQL SQL,
  * parameterized queries ($1, $2, ...), TEXT[], JSONB, TIMESTAMPTZ, and transactions.
  */
 export function createPgDb(connectionString: string): DbClient {
-  const pool = new Pool({
-    connectionString,
-    ssl:
-      connectionString.includes('localhost') ||
-      connectionString.includes('127.0.0.1')
-        ? false
-        : { rejectUnauthorized: false },
-  });
+  const pool = new Pool(buildPoolConfig(connectionString));
 
   const client: DbClient = {
     kind: 'pg',

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   CartSummary,
+  ChatConfirmPayload,
   ChatMessage,
   ChatOrderConfirmState,
   ChatThread,
@@ -86,12 +87,14 @@ export function ChatView({
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [orderConfirm, setOrderConfirm] = useState<ChatOrderConfirmState>('none');
+  const [pendingConfirm, setPendingConfirm] = useState<ChatConfirmPayload | null>(null);
+  const [errorMsgIds, setErrorMsgIds] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [dishCache, setDishCache] = useState<Record<string, Dish>>({});
   const [suggestedReplies, setSuggestedReplies] = useState<string[]>([
     'Show top dishes',
+    'My usual',
     'Check my cart',
-    'Order now',
   ]);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
@@ -132,8 +135,15 @@ export function ChatView({
   }, [activeThread?.messages.length, streaming]);
 
   useEffect(() => {
+    const pending = activeThread?.pendingConfirmation ?? null;
+    setPendingConfirm(pending);
+    setOrderConfirm(pending ? pending.state : 'none');
+  }, [activeThread?.id, activeThread?.pendingConfirmation]);
+
+  useEffect(() => {
     if (cart.itemCount === 0 && orderConfirm !== 'none') {
       setOrderConfirm('none');
+      setPendingConfirm(null);
     }
   }, [cart.itemCount, orderConfirm]);
 
@@ -141,11 +151,21 @@ export function ChatView({
     setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleSend = async (rawText?: string) => {
-    const content = (rawText ?? input).trim();
+  const handleSend = async (
+    rawText?: string,
+    confirmAction?: 'confirm' | 'cancel',
+  ) => {
+    const content = (
+      rawText ??
+      (confirmAction === 'confirm'
+        ? 'yes'
+        : confirmAction === 'cancel'
+          ? 'cancel'
+          : input)
+    ).trim();
     if (!content || streaming || !activeThread) return;
 
-    setInput('');
+    if (!confirmAction) setInput('');
     setStreaming(true);
 
     const isFirstMessage = activeThread.messages.length === 0;
@@ -196,20 +216,50 @@ export function ChatView({
         user,
         orderConfirm,
         isFirstMessage,
+        confirmAction,
       });
 
+      let sawError = false;
       for await (const event of stream) {
         if (event.type === 'tool') {
-          workingMessages = workingMessages.map((m) =>
-            m.id === assistantMsgId
-              ? { ...m, toolCalls: [...(m.toolCalls ?? []), event.toolCall] }
-              : m,
-          );
+          workingMessages = workingMessages.map((m) => {
+            if (m.id !== assistantMsgId) return m;
+            const existing = m.toolCalls ?? [];
+            const idx = existing.findIndex((t) => t.id === event.toolCall.id);
+            const nextTools =
+              idx >= 0
+                ? existing.map((t, i) => (i === idx ? event.toolCall : t))
+                : [...existing, event.toolCall];
+            return { ...m, toolCalls: nextTools };
+          });
           pushWorking();
         } else if (event.type === 'delta') {
           workingMessages = workingMessages.map((m) =>
             m.id === assistantMsgId
               ? { ...m, text: m.text + event.text }
+              : m,
+          );
+          pushWorking();
+        } else if (event.type === 'text_reset') {
+          workingMessages = workingMessages.map((m) =>
+            m.id === assistantMsgId ? { ...m, text: '' } : m,
+          );
+          pushWorking();
+        } else if (event.type === 'cart') {
+          await onRefreshCart();
+        } else if (event.type === 'confirm') {
+          setPendingConfirm(event.confirm);
+          setOrderConfirm(event.confirm.state);
+        } else if (event.type === 'error') {
+          sawError = true;
+          setErrorMsgIds((prev) => ({ ...prev, [assistantMsgId]: true }));
+          workingMessages = workingMessages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  text: event.message,
+                  isStreaming: false,
+                }
               : m,
           );
           pushWorking();
@@ -225,13 +275,19 @@ export function ChatView({
               : m,
           );
           setOrderConfirm(event.nextOrderConfirm);
-          setSuggestedReplies(event.suggestedReplies);
+          setPendingConfirm(event.confirm ?? null);
+          if (event.suggestedReplies.length > 0) {
+            setSuggestedReplies(event.suggestedReplies);
+          }
+          pushWorking(event.threadTitle);
           const persisted = await saveChatMessages(
             activeThread.id,
             workingMessages,
             event.threadTitle,
-          );
-          onThreadsChange(persisted);
+          ).catch(() => null);
+          if (persisted) {
+            onThreadsChange(persisted);
+          }
 
           if (event.cartChanged) {
             await onRefreshCart();
@@ -241,6 +297,29 @@ export function ChatView({
           }
         }
       }
+      if (!sawError) {
+        setErrorMsgIds((prev) => {
+          if (!prev[assistantMsgId]) return prev;
+          const next = { ...prev };
+          delete next[assistantMsgId];
+          return next;
+        });
+      }
+    } catch (err) {
+      setErrorMsgIds((prev) => ({ ...prev, [assistantMsgId]: true }));
+      workingMessages = workingMessages.map((m) =>
+        m.id === assistantMsgId
+          ? {
+              ...m,
+              text:
+                err instanceof Error
+                  ? err.message
+                  : 'Unable to reach Genie right now.',
+              isStreaming: false,
+            }
+          : m,
+      );
+      pushWorking();
     } finally {
       setStreaming(false);
     }
@@ -375,10 +454,12 @@ export function ChatView({
 
                   {/* Message bubble with streaming cursor */}
                   <div
-                    className={`max-w-[90%] sm:max-w-[82%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+                    className={`max-w-[90%] sm:max-w-[82%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
                       msg.role === 'user'
                         ? 'bg-[#e2372a] text-white rounded-br-sm'
-                        : 'bg-white border border-[#e8e2da] text-[#1a1816] rounded-bl-sm'
+                        : errorMsgIds[msg.id]
+                          ? 'bg-[#fdf1ef] border border-[#f5c7c2] text-[#a32218] rounded-bl-sm'
+                          : 'bg-white border border-[#e8e2da] text-[#1a1816] rounded-bl-sm'
                     }`}
                   >
                     {msg.text}
@@ -502,9 +583,45 @@ export function ChatView({
           </div>
         </div>
 
-        {/* Bottom Dock: Suggested replies + Input */}
+        {/* Bottom Dock: Pending confirm card + Suggested replies + Input */}
         <div className="shrink-0 bg-white border-t border-[#e8e2da] pb-[62px] md:pb-0">
           <div className="max-w-3xl mx-auto px-3 sm:px-6 pt-2 pb-2.5 space-y-2">
+            {pendingConfirm && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#fdf1ef] border border-[#f5c7c2]">
+                <div className="text-xs text-[#1a1816] min-w-0">
+                  <span className="font-semibold">
+                    {pendingConfirm.state === 'awaiting-second-yes'
+                      ? 'High-value order — confirm again'
+                      : 'Ready to place order'}
+                  </span>
+                  <span className="text-[#66605a] ml-2 tabular-nums">
+                    {formatRupees(pendingConfirm.total)}
+                    {pendingConfirm.eta > 0 ? ` · ETA ${pendingConfirm.eta} min` : ''}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={streaming}
+                    onClick={() => void handleSend('cancel', 'cancel')}
+                    className="min-h-[30px] px-3 rounded-lg bg-white border border-[#e8e2da] hover:bg-[#f8f6f3] text-xs font-semibold text-[#1a1816] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={streaming}
+                    onClick={() => void handleSend('yes', 'confirm')}
+                    className="min-h-[30px] px-3 rounded-lg bg-[#e2372a] hover:bg-[#c92d21] text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    {pendingConfirm.state === 'awaiting-second-yes'
+                      ? 'Confirm above ₹2,000'
+                      : 'Confirm order'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
               {suggestedReplies.map((reply) => (
                 <button

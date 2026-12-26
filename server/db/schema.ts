@@ -128,6 +128,23 @@ CREATE TABLE IF NOT EXISTS safety_events (
   source TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_safety_events_user_id ON safety_events(user_id);
+
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS pending_confirm_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS last_search_results JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- Lock down all tables via Row Level Security with no public policies.
+-- Direct PostgREST/anon access is denied; only the backend server Postgres role accesses these tables.
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE restaurants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dishes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cart_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE previews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE safety_events ENABLE ROW LEVEL SECURITY;
 `;
 
 export async function runMigrations(db: DbClient): Promise<void> {
