@@ -68,10 +68,14 @@ export async function addCartItem(
   dishId: string,
   quantity: number,
   user: UserProfile,
+  knownExistingQty?: number,
 ): Promise<{ cart: CartSummary; error?: string; conflict?: UnsafeDishConflict }> {
-  const current = await getCart(user);
-  const existingQty =
-    current.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
+  let existingQty = knownExistingQty;
+  if (existingQty === undefined) {
+    const current = await getCart(user);
+    existingQty =
+      current.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
+  }
   return setCartItemQuantity(dishId, existingQty + Math.max(1, quantity), user);
 }
 

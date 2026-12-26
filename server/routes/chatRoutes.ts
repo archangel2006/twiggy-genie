@@ -40,6 +40,7 @@ export function createChatRouter(
 ): Router {
   const router = Router();
   const requireAuth = createRequireAuth(db);
+  const activeTurns = new Set<string>();
   const chatRateLimit = createRateLimiter({
     windowMs: 60 * 1000,
     max: 30,
@@ -124,6 +125,8 @@ export function createChatRouter(
     requireAuth,
     chatRateLimit,
     async (req: AuthenticatedRequest, res, next) => {
+      const reqStartMs = Date.now();
+      let lockKey: string | null = null;
       try {
         const parsed = chatTurnSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
@@ -169,15 +172,47 @@ export function createChatRouter(
           chatId = fresh.id;
         }
 
+        // Block overlapping double-sends for the same user + chat
+        const key = `${userRow.id}:${chatId}`;
+        if (activeTurns.has(key)) {
+          throw new ServiceError(
+            409,
+            'CONFLICT',
+            'A reply is already running for this chat. Please wait a moment.',
+          );
+        }
+        activeTurns.add(key);
+        lockKey = key;
+
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
         res.flushHeaders?.();
 
+        const abortController = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        });
+
         const sendEvent = (event: string, data: Record<string, unknown>) => {
           if (res.writableEnded) return;
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         };
+
+        let lastTurnLog: {
+          model: string;
+          status: 'ok' | 'error';
+          latencyMs: number;
+          slowestStep: { step: string; ms: number };
+          timings: Record<string, unknown>;
+        } | null = null;
+
+        const remainingForTurn = Math.max(
+          1_000,
+          29_000 - (Date.now() - reqStartMs),
+        );
 
         try {
           await runGenieTurn({
@@ -189,6 +224,11 @@ export function createChatRouter(
             message,
             confirmAction,
             modelClientOverride: options.modelClientOverride,
+            signal: abortController.signal,
+            deadlineMs: remainingForTurn,
+            onTurnLog: (summary) => {
+              lastTurnLog = summary;
+            },
             emit: (ev) => {
               sendEvent(ev.type, ev.data);
             },
@@ -198,12 +238,24 @@ export function createChatRouter(
             err instanceof ServiceError ? err.error_code : 'MODEL_ERROR';
           const msg =
             err instanceof Error ? err.message : 'Genie turn failed.';
-          sendEvent('error', { error_code: code, message: msg });
+          sendEvent('error', {
+            error_code: code,
+            message: msg,
+            ...(lastTurnLog
+              ? {
+                  model: (lastTurnLog as { model: string }).model,
+                  slowestStep: (lastTurnLog as { slowestStep: unknown }).slowestStep,
+                  timings: (lastTurnLog as { timings: unknown }).timings,
+                }
+              : {}),
+          });
         } finally {
           if (!res.writableEnded) res.end();
         }
       } catch (err) {
         next(err);
+      } finally {
+        if (lockKey) activeTurns.delete(lockKey);
       }
     },
   );

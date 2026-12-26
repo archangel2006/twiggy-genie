@@ -38,6 +38,85 @@ export const GENIE_SYSTEM_PROMPT = `You are Genie, Twiggy's food ordering assist
 const MAX_TOOL_CALLS_PER_TURN = 8;
 const RATE_LIMIT_BACKOFF_MS = [600, 1500];
 const MAX_EMPTY_OR_CUTOFF_RETRIES = 1;
+export const TURN_DEADLINE_MS = 30_000;
+const MIN_RETRY_HEADROOM_MS = 2_000;
+
+function remainingBudgetMs(deadlineAt: number): number {
+  return deadlineAt - Date.now();
+}
+
+function makeTimeoutError(message = 'Genie took longer than 30 seconds to reply. Please tap Retry.'): ServiceError {
+  return new ServiceError(504, 'MODEL_TIMEOUT', message);
+}
+
+async function withDeadline<T>(
+  promise: Promise<T>,
+  deadlineAt: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw makeTimeoutError('Request was cancelled or timed out. Please tap Retry.');
+  }
+  const msLeft = remainingBudgetMs(deadlineAt);
+  if (msLeft <= 0) {
+    throw makeTimeoutError();
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(makeTimeoutError());
+    }, msLeft);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(makeTimeoutError('Request was cancelled or timed out. Please tap Retry.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function computeSlowestStep(params: {
+  modelCalls: Array<{ turn: number; totalMs: number; model: string }>;
+  toolCalls: Array<{ name: string; totalMs: number }>;
+  mcpConnectMs: number;
+  mcpListToolsMs: number;
+  dbReadMs: number;
+  dbSaveMs: number;
+}): { step: string; ms: number } {
+  const candidates: Array<{ step: string; ms: number }> = [
+    { step: 'mcp_connect', ms: params.mcpConnectMs },
+    { step: 'mcp_list_tools', ms: params.mcpListToolsMs },
+    { step: 'db_read', ms: params.dbReadMs },
+    { step: 'db_save', ms: params.dbSaveMs },
+  ];
+  for (const m of params.modelCalls) {
+    candidates.push({ step: `gemini:${m.model}:turn_${m.turn}`, ms: m.totalMs });
+  }
+  for (const t of params.toolCalls) {
+    candidates.push({ step: `tool:${t.name}`, ms: t.totalMs });
+  }
+  candidates.sort((a, b) => b.ms - a.ms);
+  return candidates[0] ?? { step: 'none', ms: 0 };
+}
 
 export interface GenieEvent {
   type:
@@ -94,23 +173,100 @@ export interface GenieStreamCallbacks {
   onTextDelta?: (delta: string) => void;
 }
 
+export interface GenieModelRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export interface GenieModelClient {
   createInteraction(
     params: GenieInteractionParams,
+    options?: GenieModelRequestOptions,
   ): Promise<GenieInteractionResponse>;
   createInteractionStream?(
     params: GenieInteractionParams,
     callbacks: GenieStreamCallbacks,
+    options?: GenieModelRequestOptions,
   ): Promise<{ response: GenieInteractionResponse; ttftMs: number }>;
+}
+
+export const DEFAULT_FREE_TIER_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-helium',
+] as const;
+
+const DAILY_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+const TRANSIENT_COOLDOWN_MS = 60 * 1000;
+const UNAVAILABLE_COOLDOWN_MS = 30 * 60 * 1000;
+const modelCooldownUntil = new Map<string, { until: number; reason: string }>();
+
+export function clearModelCooldowns(): void {
+  modelCooldownUntil.clear();
+}
+
+function getActiveCooldown(model: string): { until: number; reason: string } | null {
+  const entry = modelCooldownUntil.get(model);
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    modelCooldownUntil.delete(model);
+    return null;
+  }
+  return entry;
+}
+
+function setModelCooldown(model: string, durationMs: number, reason: string): void {
+  modelCooldownUntil.set(model, {
+    until: Date.now() + durationMs,
+    reason,
+  });
+}
+
+function generationConfigForModel(model: string): Record<string, unknown> | undefined {
+  // gemini-helium defaults to "high" thinking and can take ~29s on short turns.
+  if (model === 'gemini-helium') {
+    return { thinking_level: 'minimal' };
+  }
+  return undefined;
+}
+
+function isModelUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = getErrorStatus(err);
+  const msg = String((err as { message?: string }).message ?? '');
+  return (
+    status === 404 ||
+    status === 503 ||
+    /NOT_FOUND|no longer available|high demand|UNAVAILABLE|overloaded/i.test(msg)
+  );
+}
+
+function isAuthConfigError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = getErrorStatus(err);
+  const msg = String((err as { message?: string }).message ?? '');
+  return status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg);
 }
 
 export function getGeminiRuntimeConfig() {
   const apiKey = process.env.GEMINI_API_KEY?.trim() || config.geminiApiKey || '';
-  const model =
+  const primaryModel =
     process.env.GEMINI_MODEL?.trim() ||
     config.geminiModel ||
-    'gemini-3.5-flash-lite';
-  return { apiKey, model };
+    DEFAULT_FREE_TIER_MODELS[0];
+  const envModels = (process.env.GEMINI_MODELS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawChain =
+    envModels.length > 0
+      ? envModels
+      : config.geminiModels.length > 0
+        ? config.geminiModels
+        : [primaryModel, ...DEFAULT_FREE_TIER_MODELS];
+  const models = Array.from(new Set(rawChain));
+  return { apiKey, model: primaryModel, models };
 }
 
 interface RawStreamEvent {
@@ -141,21 +297,35 @@ export function createDefaultGeminiClient(apiKey: string): GenieModelClient {
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
+  // Disable the SDK's internal attempt-count-backoff (maxRetries: 4), which
+  // ignores AbortSignal while sleeping on 429/5XX and turns a 115ms HTTP 429
+  // into a 28-100s timeout. callModelWithRetry owns bounded, abort-safe retries.
+  const buildRequestOptions = (options?: GenieModelRequestOptions) =>
+    ({
+      retries: { strategy: 'none' },
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.timeoutMs ? { timeout_ms: options.timeoutMs } : {}),
+    }) as Parameters<typeof ai.interactions.create>[1];
+
   return {
-    async createInteraction(params) {
+    async createInteraction(params, options) {
       const res = await ai.interactions.create(
         params as Parameters<typeof ai.interactions.create>[0],
+        buildRequestOptions(options),
       );
       return res as unknown as GenieInteractionResponse;
     },
 
-    async createInteractionStream(params, callbacks) {
+    async createInteractionStream(params, callbacks, options) {
       const t0 = Date.now();
       let ttftMs = -1;
-      const stream = (await ai.interactions.create({
-        ...(params as Parameters<typeof ai.interactions.create>[0]),
-        stream: true,
-      } as Parameters<typeof ai.interactions.create>[0])) as unknown as AsyncIterable<RawStreamEvent>;
+      const stream = (await ai.interactions.create(
+        {
+          ...(params as Parameters<typeof ai.interactions.create>[0]),
+          stream: true,
+        } as Parameters<typeof ai.interactions.create>[0],
+        buildRequestOptions(options),
+      )) as unknown as AsyncIterable<RawStreamEvent>;
 
       const stepMap = new Map<
         number,
@@ -173,6 +343,9 @@ export function createDefaultGeminiClient(apiKey: string): GenieModelClient {
       let streamErrorMsg: string | undefined;
 
       for await (const ev of stream) {
+        if (options?.signal?.aborted) {
+          throw makeTimeoutError();
+        }
         if (ev.event_type === 'error') {
           streamErrorMsg = ev.error?.message || 'Model stream emitted an error event.';
         } else if (
@@ -298,28 +471,53 @@ function isClearNo(message: string): boolean {
   return /^(no|cancel|nahi)[.!]?$/i.test(message.trim());
 }
 
+function getErrorStatus(err: unknown): number {
+  if (!err || typeof err !== 'object') return 0;
+  const e = err as {
+    status?: number | string;
+    statusCode?: number | string;
+    code?: number | string;
+  };
+  return Number(e.status ?? e.statusCode ?? e.code ?? 0);
+}
+
+function isDailyQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const msg = String((err as { message?: string }).message ?? '');
+  return /per\s*day|daily|requests\s+per\s+day|retry\s+in\s+\d+h/i.test(msg);
+}
+
 function isRateLimitError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const e = err as { status?: number; code?: string | number; message?: string };
-  const status = Number(e.status ?? e.code ?? 0);
-  const msg = String(e.message ?? '');
+  const status = getErrorStatus(err);
+  const msg = String((err as { message?: string }).message ?? '');
   return (
     status === 429 ||
     status === 503 ||
-    /RESOURCE_EXHAUSTED|rate\s*limit|quota|429|UNAVAILABLE/i.test(msg)
+    /RESOURCE_EXHAUSTED|too_many_requests|rate\s*limit|quota|429|UNAVAILABLE/i.test(msg)
   );
 }
 
-function mapGeminiError(err: unknown): ServiceError {
+function mapGeminiError(err: unknown, model?: string): ServiceError {
   if (err instanceof ServiceError) return err;
-  const e = err as { status?: number; code?: string | number; message?: string };
-  const status = Number(e?.status ?? e?.code ?? 0);
-  const rawMsg = String(e?.message ?? err ?? 'Model request failed.');
+  const status = getErrorStatus(err);
+  const rawMsg = String((err as { message?: string })?.message ?? err ?? 'Model request failed.');
   const msg = rawMsg
     .replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED_KEY]')
     .slice(0, 300);
 
-  if (status === 429 || /RESOURCE_EXHAUSTED|rate\s*limit|429/i.test(rawMsg)) {
+  if (
+    status === 429 ||
+    /RESOURCE_EXHAUSTED|too_many_requests|rate\s*limit|429/i.test(rawMsg)
+  ) {
+    if (isDailyQuotaError(err)) {
+      const label = model ? ` for ${model}` : '';
+      return new ServiceError(
+        429,
+        'MODEL_RATE_LIMIT',
+        `Gemini free-tier daily quota exceeded${label}. Switch GEMINI_MODEL to gemini-3.5-flash-lite or upgrade your API key in Settings > Secrets.`,
+      );
+    }
     return new ServiceError(
       429,
       'MODEL_RATE_LIMIT',
@@ -368,6 +566,9 @@ async function callModelWithRetry(
   errorsLog: string[],
   onTextDelta: (delta: string) => void,
   onTextReset: () => void,
+  deadlineAt: number,
+  signal?: AbortSignal,
+  options?: { hasFallback?: boolean },
 ): Promise<{
   response: GenieInteractionResponse;
   ttftMs: number;
@@ -380,24 +581,43 @@ async function callModelWithRetry(
   let totalRetries = 0;
 
   while (true) {
+    if (signal?.aborted || remainingBudgetMs(deadlineAt) <= 0) {
+      throw makeTimeoutError();
+    }
     const t0 = Date.now();
     let emittedAny = false;
     let emittedText = '';
     try {
       let response: GenieInteractionResponse;
       let ttftMs: number;
+      const requestOpts: GenieModelRequestOptions = {
+        signal,
+        timeoutMs: Math.max(1_000, remainingBudgetMs(deadlineAt)),
+      };
       if (client.createInteractionStream) {
-        const res = await client.createInteractionStream(params, {
-          onTextDelta: (delta) => {
-            emittedAny = true;
-            emittedText += delta;
-            onTextDelta(delta);
-          },
-        });
+        const res = await withDeadline(
+          client.createInteractionStream(
+            params,
+            {
+              onTextDelta: (delta) => {
+                emittedAny = true;
+                emittedText += delta;
+                onTextDelta(delta);
+              },
+            },
+            requestOpts,
+          ),
+          deadlineAt,
+          signal,
+        );
         response = res.response;
         ttftMs = res.ttftMs;
       } else {
-        response = await client.createInteraction(params);
+        response = await withDeadline(
+          client.createInteraction(params, requestOpts),
+          deadlineAt,
+          signal,
+        );
         ttftMs = Date.now() - t0;
       }
 
@@ -434,11 +654,20 @@ async function callModelWithRetry(
         streamed: emittedAny,
       };
     } catch (err) {
+      if (err instanceof ServiceError && err.error_code === 'MODEL_TIMEOUT') {
+        throw err;
+      }
+      if (signal?.aborted || remainingBudgetMs(deadlineAt) <= 0) {
+        throw makeTimeoutError();
+      }
       if (err instanceof ModelIncompleteError) {
         if (emittedAny) {
           onTextReset();
         }
-        if (incompleteRetries < MAX_EMPTY_OR_CUTOFF_RETRIES) {
+        if (
+          incompleteRetries < MAX_EMPTY_OR_CUTOFF_RETRIES &&
+          remainingBudgetMs(deadlineAt) > MIN_RETRY_HEADROOM_MS + 250
+        ) {
           incompleteRetries += 1;
           totalRetries += 1;
           errorsLog.push(`model_incomplete_retry_${incompleteRetries}`);
@@ -452,19 +681,23 @@ async function callModelWithRetry(
         );
       }
 
+      const delayMs = RATE_LIMIT_BACKOFF_MS[rateLimitAttempts] ?? 0;
       if (
         !emittedAny &&
+        !options?.hasFallback &&
         isRateLimitError(err) &&
-        rateLimitAttempts < RATE_LIMIT_BACKOFF_MS.length
+        !isDailyQuotaError(err) &&
+        rateLimitAttempts < RATE_LIMIT_BACKOFF_MS.length &&
+        remainingBudgetMs(deadlineAt) > MIN_RETRY_HEADROOM_MS + delayMs
       ) {
         rateLimitAttempts += 1;
         totalRetries += 1;
         errorsLog.push(`model_retry_${rateLimitAttempts}`);
-        await sleep(RATE_LIMIT_BACKOFF_MS[rateLimitAttempts - 1]);
+        await sleep(delayMs);
         continue;
       }
 
-      throw mapGeminiError(err);
+      throw mapGeminiError(err, params.model);
     }
   }
 }
@@ -727,8 +960,27 @@ export async function runGenieTurn(params: {
   confirmAction?: 'confirm' | 'cancel';
   emit: (event: GenieEvent) => void;
   modelClientOverride?: GenieModelClient;
+  modelCandidates?: string[];
+  signal?: AbortSignal;
+  deadlineMs?: number;
+  onTurnLog?: (summary: {
+    model: string;
+    status: 'ok' | 'error';
+    latencyMs: number;
+    slowestStep: { step: string; ms: number };
+    timings: Record<string, unknown>;
+  }) => void;
 }): Promise<void> {
   const startMs = Date.now();
+  const turnAbort = new AbortController();
+  const deadlineMs = params.deadlineMs ?? TURN_DEADLINE_MS;
+  const deadlineAt = startMs + deadlineMs;
+  const deadlineTimer = setTimeout(() => {
+    turnAbort.abort();
+  }, deadlineMs);
+  const onParentAbort = () => turnAbort.abort();
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
   const {
     db,
     userRow,
@@ -742,8 +994,14 @@ export async function runGenieTurn(params: {
   } = params;
 
   const trimmed = message.trim();
-  const chatRow = await getChatRow(db, userRow.id, chatId);
-  const { apiKey, model } = getGeminiRuntimeConfig();
+  const { apiKey, model, models: configuredModels } = getGeminiRuntimeConfig();
+  const candidateModels =
+    params.modelCandidates && params.modelCandidates.length > 0
+      ? params.modelCandidates
+      : modelClientOverride
+        ? [model]
+        : configuredModels;
+  let activeModel = candidateModels[0] ?? model;
 
   const toolsUsed: string[] = [];
   const errorsLog: string[] = [];
@@ -758,44 +1016,136 @@ export async function runGenieTurn(params: {
   let outputTokens = 0;
   let nextTitle: string | undefined;
 
-  const emitAndLogTool = (
-    id: string,
-    name: string,
-    args: Record<string, unknown>,
-    payload: Record<string, unknown>,
-    isError: boolean,
-  ) => {
-    const callText = formatToolCallSummary(name, args);
-    const resultText = formatToolResultSummary(name, payload, isError);
-    const toolCall: ToolCallLog = {
-      id,
-      call: callText,
-      result: resultText,
-      status: 'done',
+  let mcpConnectMs = 0;
+  let mcpListToolsMs = 0;
+  let dbReadMs = 0;
+  let dbSaveMs = 0;
+  const modelTimings: Array<{
+    turn: number;
+    model: string;
+    ttftMs: number;
+    totalMs: number;
+    retries: number;
+    streamed: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    thoughtTokens: number;
+    toolCallCount: number;
+    status?: 'ok' | 'error';
+    error?: string;
+  }> = [];
+  const toolTimings: Array<{ name: string; totalMs: number; isError: boolean }> = [];
+  let loggedTurn = false;
+
+  const logTurn = (usedModel: string, status: 'ok' | 'error') => {
+    if (loggedTurn) return;
+    loggedTurn = true;
+    const totalMs = Date.now() - startMs;
+    const slowestStep = computeSlowestStep({
+      modelCalls: modelTimings,
+      toolCalls: toolTimings,
+      mcpConnectMs,
+      mcpListToolsMs,
+      dbReadMs,
+      dbSaveMs,
+    });
+    const timingsObj = {
+      mcpConnectMs,
+      mcpListToolsMs,
+      dbReadMs,
+      dbSaveMs,
+      dbTotalMs: dbReadMs + dbSaveMs,
+      modelCalls: modelTimings,
+      toolCalls: toolTimings,
+      totalMs,
     };
-    toolLogs.push(toolCall);
-    emit({ type: 'tool_result', data: { id, name, payload, isError, toolCall } });
+    params.onTurnLog?.({
+      model: usedModel,
+      status,
+      latencyMs: totalMs,
+      slowestStep,
+      timings: timingsObj,
+    });
+    console.info(
+      '[genie-turn]',
+      JSON.stringify({
+        chatId,
+        model: usedModel,
+        status,
+        tools: toolsUsed,
+        errors: errorsLog,
+        latencyMs: totalMs,
+        inputTokens,
+        outputTokens,
+        slowestStep,
+        timings: timingsObj,
+      }),
+    );
   };
 
-  // Set title on first user message
-  const existingMsgs = await getRecentMessages(db, userRow.id, chatId, 20);
-  if (
-    existingMsgs.length === 0 &&
-    trimmed &&
-    (chatRow.title === 'New conversation' || chatRow.title === 'Order ideas')
-  ) {
-    nextTitle = trimmed.slice(0, 48);
-    await updateChatState(db, userRow.id, chatId, { title: nextTitle });
-  }
+  try {
+    const tDbRead0 = Date.now();
+    const [chatRow, existingMsgs, cart] = await withDeadline(
+      Promise.all([
+        getChatRow(db, userRow.id, chatId),
+        getRecentMessages(db, userRow.id, chatId, 20),
+        getCart(db, {
+          id: userRow.id,
+          city: userRow.city,
+          lat: userRow.lat,
+          lng: userRow.lng,
+          diet: userRow.diet,
+          allergens: userRow.allergens ?? [],
+        }),
+      ]),
+      deadlineAt,
+      turnAbort.signal,
+    );
+    dbReadMs = Date.now() - tDbRead0;
 
-  // Persist user message right away
-  const userLabel =
-    confirmAction === 'confirm'
-      ? trimmed || 'Confirm order'
-      : confirmAction === 'cancel'
-        ? trimmed || 'Cancel order'
-        : trimmed;
-  await appendChatMessage(db, userRow.id, chatId, 'user', userLabel);
+    const emitAndLogTool = (
+      id: string,
+      name: string,
+      args: Record<string, unknown>,
+      payload: Record<string, unknown>,
+      isError: boolean,
+    ) => {
+      const callText = formatToolCallSummary(name, args);
+      const resultText = formatToolResultSummary(name, payload, isError);
+      const toolCall: ToolCallLog = {
+        id,
+        call: callText,
+        result: resultText,
+        status: 'done',
+      };
+      toolLogs.push(toolCall);
+      emit({ type: 'tool_result', data: { id, name, payload, isError, toolCall } });
+    };
+
+    // Set title on first user message & persist user message in parallel
+    const userLabel =
+      confirmAction === 'confirm'
+        ? trimmed || 'Confirm order'
+        : confirmAction === 'cancel'
+          ? trimmed || 'Cancel order'
+          : trimmed;
+
+    const tUserSave0 = Date.now();
+    const persistOps: Promise<unknown>[] = [
+      appendChatMessage(db, userRow.id, chatId, 'user', userLabel),
+    ];
+    if (
+      existingMsgs.length === 0 &&
+      trimmed &&
+      (chatRow.title === 'New conversation' || chatRow.title === 'Order ideas')
+    ) {
+      nextTitle = trimmed.slice(0, 48);
+      persistOps.push(
+        updateChatState(db, userRow.id, chatId, { title: nextTitle }),
+      );
+    }
+    await withDeadline(Promise.all(persistOps), deadlineAt, turnAbort.signal);
+    dbSaveMs += Date.now() - tUserSave0;
 
   // --- Confirmation Gate (AGENT.md §4): server alone calls place_order ---
   const hasPending =
@@ -978,18 +1328,7 @@ export async function runGenieTurn(params: {
             confirm: null,
           },
         });
-        console.info(
-          '[genie-turn]',
-          JSON.stringify({
-            chatId,
-            model: 'server-confirm',
-            tools: toolsUsed,
-            errors: errorsLog,
-            latencyMs: Date.now() - startMs,
-            inputTokens: 0,
-            outputTokens: 0,
-          }),
-        );
+        logTurn('server-confirm', 'ok');
         return;
       } finally {
         await mcpClient.close().catch(() => undefined);
@@ -1051,13 +1390,21 @@ export async function runGenieTurn(params: {
 
   const modelClient = modelClientOverride ?? createDefaultGeminiClient(apiKey);
   const tMcpConn0 = Date.now();
-  const mcpClient = await connectUserMcpClient(mcpBaseUrl, userToken);
-  const mcpConnectMs = Date.now() - tMcpConn0;
+  const mcpClient = await withDeadline(
+    connectUserMcpClient(mcpBaseUrl, userToken),
+    deadlineAt,
+    turnAbort.signal,
+  );
+  mcpConnectMs = Date.now() - tMcpConn0;
 
   try {
     const tList0 = Date.now();
-    const listed = await mcpClient.listTools();
-    const mcpListToolsMs = Date.now() - tList0;
+    const listed = await withDeadline(
+      mcpClient.listTools(),
+      deadlineAt,
+      turnAbort.signal,
+    );
+    mcpListToolsMs = Date.now() - tList0;
 
     // AGENT.md §4: The model NEVER receives place_order.
     const modelTools = listed.tools
@@ -1069,16 +1416,6 @@ export async function runGenieTurn(params: {
         parameters: sanitizeSchema(t.inputSchema),
       }));
 
-    const tCtx0 = Date.now();
-    const cart = await getCart(db, {
-      id: userRow.id,
-      city: userRow.city,
-      lat: userRow.lat,
-      lng: userRow.lng,
-      diet: userRow.diet,
-      allergens: userRow.allergens ?? [],
-    });
-
     const contextBlock = buildContextSummary({
       userRow,
       cart,
@@ -1087,7 +1424,6 @@ export async function runGenieTurn(params: {
         : [],
       lastOrderId: chatRow.last_order_id,
     });
-    const contextMs = Date.now() - tCtx0;
 
     const conversationSteps: unknown[] = [
       {
@@ -1117,45 +1453,189 @@ export async function runGenieTurn(params: {
       ? [...chatRow.last_search_results]
       : [];
 
-    const modelTimings: Array<{
-      turn: number;
-      model: string;
-      ttftMs: number;
-      totalMs: number;
-      retries: number;
-      streamed: boolean;
-      inputTokens: number;
-      outputTokens: number;
-      thoughtTokens: number;
-      toolCallCount: number;
-    }> = [];
-    const toolTimings: Array<{ name: string; totalMs: number; isError: boolean }> = [];
+    const modelSwitchTraceKeys = new Set<string>();
+    const emitModelSwitchTrace = (
+      fromModel: string,
+      toModel: string,
+      reason: string,
+      note: string,
+    ) => {
+      const key = `${fromModel}->${toModel}`;
+      if (modelSwitchTraceKeys.has(key)) return;
+      modelSwitchTraceKeys.add(key);
+      const id = `ms_${Date.now()}_${modelSwitchTraceKeys.size}`;
+      const toolCall: ToolCallLog = {
+        id,
+        call: `model: ${fromModel} ${reason}`,
+        result: `${note} ${toModel} (may take a moment)`,
+        status: 'done',
+      };
+      toolLogs.push(toolCall);
+      emit({
+        type: 'tool_result',
+        data: {
+          id,
+          name: 'model_switch',
+          payload: { from: fromModel, to: toModel, reason },
+          isError: false,
+          toolCall,
+        },
+      });
+    };
 
     for (let turn = 0; turn < MAX_TOOL_CALLS_PER_TURN + 1; turn++) {
       const canUseTools = totalToolCalls < MAX_TOOL_CALLS_PER_TURN;
       let turnStreamedText = '';
 
-      const callRes = await callModelWithRetry(
-        modelClient,
-        {
-          model,
-          system_instruction: GENIE_SYSTEM_PROMPT,
-          input: conversationSteps,
-          tools: canUseTools ? modelTools : undefined,
-          store: false,
-        },
-        errorsLog,
-        (delta) => {
-          turnStreamedText += delta;
-          streamedReplyText += delta;
-          emit({ type: 'text', data: { text: delta } });
-        },
-        () => {
-          turnStreamedText = '';
-          streamedReplyText = '';
-          emit({ type: 'text_reset', data: {} });
-        },
-      );
+      // Order candidates starting from activeModel, skipping models in active cooldown
+      const ordered = [
+        activeModel,
+        ...candidateModels.filter((m) => m !== activeModel),
+      ];
+      const available = ordered.filter((m) => !getActiveCooldown(m));
+      const attemptList = available.length > 0 ? available : ordered;
+
+      // Surface one clear trace when the primary model is already in cooldown
+      const primaryModel = candidateModels[0];
+      if (
+        turn === 0 &&
+        primaryModel &&
+        attemptList[0] !== primaryModel &&
+        candidateModels.length > 1
+      ) {
+        const cd = getActiveCooldown(primaryModel);
+        emitModelSwitchTrace(
+          primaryModel,
+          attemptList[0],
+          cd?.reason ?? 'quota exhausted',
+          'Using fallback',
+        );
+      }
+
+      let callRes: Awaited<ReturnType<typeof callModelWithRetry>> | undefined;
+      let lastModelErr: unknown;
+      const triedModels: string[] = [];
+
+      for (let i = 0; i < attemptList.length; i++) {
+        const candidate = attemptList[i];
+        const hasFallback = i < attemptList.length - 1;
+        triedModels.push(candidate);
+        activeModel = candidate;
+        const tModelCall0 = Date.now();
+        turnStreamedText = '';
+
+        try {
+          callRes = await callModelWithRetry(
+            modelClient,
+            {
+              model: candidate,
+              system_instruction: GENIE_SYSTEM_PROMPT,
+              input: conversationSteps,
+              tools: canUseTools ? modelTools : undefined,
+              generation_config: generationConfigForModel(candidate),
+              store: false,
+            },
+            errorsLog,
+            (delta) => {
+              turnStreamedText += delta;
+              streamedReplyText += delta;
+              emit({ type: 'text', data: { text: delta } });
+            },
+            () => {
+              turnStreamedText = '';
+              streamedReplyText = '';
+              emit({ type: 'text_reset', data: {} });
+            },
+            deadlineAt,
+            turnAbort.signal,
+            { hasFallback },
+          );
+          lastModelErr = undefined;
+          break;
+        } catch (modelErr) {
+          lastModelErr = modelErr;
+          const mappedCode =
+            modelErr instanceof ServiceError
+              ? modelErr.error_code
+              : modelErr instanceof Error
+                ? modelErr.name
+                : 'MODEL_ERROR';
+          modelTimings.push({
+            turn: turn + 1,
+            model: candidate,
+            ttftMs: -1,
+            totalMs: Date.now() - tModelCall0,
+            retries: 0,
+            streamed: Boolean(turnStreamedText),
+            inputTokens: 0,
+            outputTokens: 0,
+            thoughtTokens: 0,
+            toolCallCount: 0,
+            status: 'error',
+            error: mappedCode,
+          });
+
+          const isAuthFail = isAuthConfigError(modelErr);
+          const isTimeout =
+            modelErr instanceof ServiceError &&
+            modelErr.error_code === 'MODEL_TIMEOUT';
+          const canFallback =
+            hasFallback &&
+            !isAuthFail &&
+            !turnAbort.signal.aborted &&
+            (!isTimeout || remainingBudgetMs(deadlineAt) > 5_000) &&
+            (mappedCode === 'MODEL_RATE_LIMIT' ||
+              isRateLimitError(modelErr) ||
+              isModelUnavailableError(modelErr) ||
+              isTimeout);
+
+          if (!canFallback) {
+            break;
+          }
+
+          let switchReason = 'rate-limited';
+          if (isDailyQuotaError(modelErr)) {
+            switchReason = 'quota exhausted';
+            setModelCooldown(candidate, DAILY_QUOTA_COOLDOWN_MS, switchReason);
+          } else if (mappedCode === 'MODEL_RATE_LIMIT' || isRateLimitError(modelErr)) {
+            switchReason = 'rate-limited';
+            setModelCooldown(candidate, TRANSIENT_COOLDOWN_MS, switchReason);
+          } else if (isModelUnavailableError(modelErr)) {
+            const isNotFound = getErrorStatus(modelErr) === 404;
+            switchReason = isNotFound ? 'unavailable' : 'high demand';
+            setModelCooldown(
+              candidate,
+              isNotFound ? UNAVAILABLE_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS,
+              switchReason,
+            );
+          } else if (isTimeout) {
+            switchReason = 'timed out';
+            setModelCooldown(candidate, TRANSIENT_COOLDOWN_MS, switchReason);
+          } else {
+            setModelCooldown(candidate, TRANSIENT_COOLDOWN_MS, switchReason);
+          }
+
+          if (streamedReplyText) {
+            streamedReplyText = '';
+            emit({ type: 'text_reset', data: {} });
+          }
+
+          const nextCandidate = attemptList[i + 1];
+          errorsLog.push(`model_switch:${candidate}->${nextCandidate}`);
+          emitModelSwitchTrace(candidate, nextCandidate, switchReason, 'Switching to');
+        }
+      }
+
+      if (!callRes) {
+        if (triedModels.length > 1 && lastModelErr instanceof ServiceError) {
+          throw new ServiceError(
+            lastModelErr.status,
+            lastModelErr.error_code,
+            `All free-tier Gemini models failed (${triedModels.join(', ')}). ${lastModelErr.message}`,
+          );
+        }
+        throw lastModelErr ?? new ServiceError(502, 'MODEL_ERROR', 'All Gemini models failed.');
+      }
 
       const interaction = callRes.response;
       const inTok = Number(
@@ -1179,7 +1659,7 @@ export async function runGenieTurn(params: {
 
       modelTimings.push({
         turn: turn + 1,
-        model,
+        model: activeModel,
         ttftMs: callRes.ttftMs,
         totalMs: callRes.totalMs,
         retries: callRes.retries,
@@ -1188,6 +1668,7 @@ export async function runGenieTurn(params: {
         outputTokens: outTok,
         thoughtTokens: thoughtTok,
         toolCallCount: functionCalls.length,
+        status: 'ok',
       });
 
       if (functionCalls.length === 0 || !canUseTools) {
@@ -1246,14 +1727,21 @@ export async function runGenieTurn(params: {
         let payload: Record<string, unknown>;
         let isError = false;
         try {
-          const rawRes = await mcpClient.callTool({
-            name: toolName,
-            arguments: args,
-          });
+          const rawRes = await withDeadline(
+            mcpClient.callTool({
+              name: toolName,
+              arguments: args,
+            }),
+            deadlineAt,
+            turnAbort.signal,
+          );
           const parsed = parseMcpToolPayload(rawRes);
           payload = parsed.payload;
           isError = parsed.isError;
         } catch (toolErr) {
+          if (toolErr instanceof ServiceError && toolErr.error_code === 'MODEL_TIMEOUT') {
+            throw toolErr;
+          }
           isError = true;
           payload = {
             error_code: 'TOOL_ERROR',
@@ -1341,13 +1829,6 @@ export async function runGenieTurn(params: {
       conversationSteps.push(...steps, ...resultSteps);
     }
 
-    const tSave0 = Date.now();
-    if (latestSearchDishes.length > 0) {
-      await updateChatState(db, userRow.id, chatId, {
-        lastSearchResults: latestSearchDishes,
-      });
-    }
-
     if (!finalReply) {
       throw new ServiceError(
         502,
@@ -1364,21 +1845,43 @@ export async function runGenieTurn(params: {
       });
     }
 
-    await appendChatMessage(db, userRow.id, chatId, 'assistant', finalReply, {
-      toolCalls: toolLogs,
-      dishIds: collectedDishIds.slice(0, 6),
-      showCartPreview,
-    });
-    const dbSaveMs = Date.now() - tSave0;
+    const tSave0 = Date.now();
+    const saveOps: Promise<unknown>[] = [
+      appendChatMessage(db, userRow.id, chatId, 'assistant', finalReply, {
+        toolCalls: toolLogs,
+        dishIds: collectedDishIds.slice(0, 6),
+        showCartPreview,
+      }),
+    ];
+    if (latestSearchDishes.length > 0) {
+      saveOps.push(
+        updateChatState(db, userRow.id, chatId, {
+          lastSearchResults: latestSearchDishes,
+        }),
+      );
+    }
+    await Promise.all(saveOps);
+    dbSaveMs += Date.now() - tSave0;
 
     const totalMs = Date.now() - startMs;
+    const slowestStep = computeSlowestStep({
+      modelCalls: modelTimings,
+      toolCalls: toolTimings,
+      mcpConnectMs,
+      mcpListToolsMs,
+      dbReadMs,
+      dbSaveMs,
+    });
     const timings = {
       mcpConnectMs,
       mcpListToolsMs,
-      contextMs,
+      contextMs: dbReadMs,
+      dbReadMs,
+      dbSaveMs,
+      dbTotalMs: dbReadMs + dbSaveMs,
       modelCalls: modelTimings,
       toolCalls: toolTimings,
-      dbSaveMs,
+      slowestStep,
       totalMs,
     };
 
@@ -1400,25 +1903,27 @@ export async function runGenieTurn(params: {
         orderPlacedIds,
         threadTitle: nextTitle,
         confirm: nextConfirm,
-        model,
+        model: activeModel,
         timings,
       },
     });
 
-    console.info(
-      '[genie-turn]',
-      JSON.stringify({
-        chatId,
-        model,
-        tools: toolsUsed,
-        errors: errorsLog,
-        latencyMs: totalMs,
-        inputTokens,
-        outputTokens,
-        timings,
-      }),
-    );
+    logTurn(activeModel, 'ok');
   } finally {
     await mcpClient.close().catch(() => undefined);
+  }
+  } catch (err) {
+    errorsLog.push(
+      err instanceof ServiceError
+        ? err.error_code
+        : err instanceof Error
+          ? err.name
+          : 'UNKNOWN_ERROR',
+    );
+    logTurn(activeModel, 'error');
+    throw err;
+  } finally {
+    clearTimeout(deadlineTimer);
+    params.signal?.removeEventListener('abort', onParentAbort);
   }
 }

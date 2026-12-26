@@ -354,6 +354,7 @@ export async function searchDishes(
     query?: string;
     cuisines?: CuisineType[];
     restaurantIds?: string[];
+    dishIds?: string[];
     minPrice?: number;
     maxPrice?: number;
     minRating?: number;
@@ -374,16 +375,32 @@ export async function searchDishes(
   hiddenBySafetyCount: number;
 }> {
   const coords = await resolveUserCoords(db, user);
-  const dishRes = await db.query<JoinedDishRow>(
-    `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
-            d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating,
-            r.name AS restaurant_name, r.city AS restaurant_city, r.cuisine,
-            r.is_open AS restaurant_is_open, r.open_hours, r.lat, r.lng
-     FROM dishes d
-     JOIN restaurants r ON r.id = d.restaurant_id
-     WHERE r.city = $1`,
-    [user.city],
-  );
+  const dishIds =
+    params.dishIds && params.dishIds.length > 0
+      ? Array.from(new Set(params.dishIds)).slice(0, 100)
+      : null;
+
+  const dishRes = dishIds
+    ? await db.query<JoinedDishRow>(
+        `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
+                d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating,
+                r.name AS restaurant_name, r.city AS restaurant_city, r.cuisine,
+                r.is_open AS restaurant_is_open, r.open_hours, r.lat, r.lng
+         FROM dishes d
+         JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.city = $1 AND d.id = ANY($2::text[])`,
+        [user.city, dishIds],
+      )
+    : await db.query<JoinedDishRow>(
+        `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
+                d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating,
+                r.name AS restaurant_name, r.city AS restaurant_city, r.cuisine,
+                r.is_open AS restaurant_is_open, r.open_hours, r.lat, r.lng
+         FROM dishes d
+         JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.city = $1`,
+        [user.city],
+      );
 
   const excludedAllergens = Array.from(
     new Set([...user.allergens, ...(params.excludeAllergens ?? [])]),

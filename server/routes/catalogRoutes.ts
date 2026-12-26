@@ -133,6 +133,7 @@ export function createCatalogRouter(db: DbClient): Router {
           (c): c is CuisineType => validCuisines.has(c),
         );
         const restaurantIds = parseCsvList(req.query.restaurant_ids);
+        const dishIds = parseCsvList(req.query.ids);
         const excludeAllergens = parseCsvList(
           req.query.exclude_allergens,
         ).filter((a): a is Allergen => validAllergens.has(a));
@@ -160,6 +161,7 @@ export function createCatalogRouter(db: DbClient): Router {
               typeof req.query.query === 'string' ? req.query.query : undefined,
             cuisines,
             restaurantIds,
+            dishIds: dishIds.length > 0 ? dishIds : undefined,
             minPrice: parseOptionalNumber(req.query.min_price),
             maxPrice: parseOptionalNumber(req.query.max_price),
             minRating: parseOptionalNumber(req.query.min_rating),

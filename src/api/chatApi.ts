@@ -74,17 +74,49 @@ export async function* streamChat(params: {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      chat_id: params.threadId,
-      message: params.message,
-      ...(params.confirmAction ? { confirm_action: params.confirmAction } : {}),
-    }),
-  });
+  const controller = new AbortController();
+  const timeoutMs = 31_000;
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch('/api/chat', {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        chat_id: params.threadId,
+        message: params.message,
+        ...(params.confirmAction ? { confirm_action: params.confirmAction } : {}),
+      }),
+    });
+  } catch (err) {
+    window.clearTimeout(timer);
+    if (timedOut) {
+      yield {
+        type: 'error',
+        errorCode: 'MODEL_TIMEOUT',
+        message: 'Genie took longer than 30 seconds to reply. Please tap Retry.',
+      };
+      return;
+    }
+    yield {
+      type: 'error',
+      errorCode: 'MODEL_ERROR',
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach Genie right now.',
+    };
+    return;
+  }
 
   if (!res.ok) {
+    window.clearTimeout(timer);
     if (res.status === 401) {
       setAuthToken(null);
     }
@@ -105,6 +137,7 @@ export async function* streamChat(params: {
   }
 
   if (!res.body) {
+    window.clearTimeout(timer);
     yield {
       type: 'error',
       errorCode: 'MODEL_ERROR',
@@ -119,6 +152,7 @@ export async function* streamChat(params: {
 
   const toolCallsById = new Map<string, ToolCallLog>();
 
+  try {
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -197,12 +231,33 @@ export async function* streamChat(params: {
           orderPlacedIds: Array.isArray(data.orderPlacedIds)
             ? (data.orderPlacedIds as string[])
             : undefined,
-          threadTitle:
-            typeof data.threadTitle === 'string' ? data.threadTitle : undefined,
-          confirm: (data.confirm as ChatConfirmPayload | null) ?? null,
-          model: typeof data.model === 'string' ? data.model : undefined,
-        };
+            threadTitle:
+              typeof data.threadTitle === 'string' ? data.threadTitle : undefined,
+            confirm: (data.confirm as ChatConfirmPayload | null) ?? null,
+            model: typeof data.model === 'string' ? data.model : undefined,
+          };
+        }
       }
     }
+  } catch (err) {
+    if (timedOut) {
+      yield {
+        type: 'error',
+        errorCode: 'MODEL_TIMEOUT',
+        message: 'Genie took longer than 30 seconds to reply. Please tap Retry.',
+      };
+      return;
+    }
+    yield {
+      type: 'error',
+      errorCode: 'MODEL_ERROR',
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Connection lost while waiting for Genie.',
+    };
+  } finally {
+    window.clearTimeout(timer);
+    reader.releaseLock();
   }
 }

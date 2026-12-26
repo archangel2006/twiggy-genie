@@ -14,6 +14,10 @@ export const config = {
   databaseUrl: process.env.DATABASE_URL?.trim() || '',
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
   geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
+  geminiModels: (process.env.GEMINI_MODELS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
   tokenTtlDays: Math.max(1, Number(process.env.TOKEN_TTL_DAYS || 30)),
   previewTtlMinutes: 10,
   highValueThreshold: 2000,

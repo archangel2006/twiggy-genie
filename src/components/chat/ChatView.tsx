@@ -7,7 +7,9 @@ import {
   Minus,
   PanelLeft,
   Plus,
+  RotateCcw,
   Send,
+  ShieldCheck,
   ShoppingBag,
   SquarePen,
   Star,
@@ -28,8 +30,7 @@ import {
   formatDietLabel,
   formatRupees,
   formatVegTag,
-  getDishById,
-  saveChatMessages,
+  getDishesByIds,
   streamChat,
 } from '../../api';
 import { CartPanelContent } from '../cart/CartPanelContent';
@@ -89,8 +90,12 @@ export function ChatView({
   const [orderConfirm, setOrderConfirm] = useState<ChatOrderConfirmState>('none');
   const [pendingConfirm, setPendingConfirm] = useState<ChatConfirmPayload | null>(null);
   const [errorMsgIds, setErrorMsgIds] = useState<Record<string, boolean>>({});
+  const [retryPayloads, setRetryPayloads] = useState<
+    Record<string, { text: string; confirmAction?: 'confirm' | 'cancel' }>
+  >({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [dishCache, setDishCache] = useState<Record<string, Dish>>({});
+  const [hydratingIds, setHydratingIds] = useState<Record<string, boolean>>({});
   const [suggestedReplies, setSuggestedReplies] = useState<string[]>([
     'Show top dishes',
     'My usual',
@@ -98,37 +103,53 @@ export function ChatView({
   ]);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const sendingRef = useRef(false);
+  const requestedDishIdsRef = useRef<Set<string>>(new Set());
   const activeThread =
     threads.find((thread) => thread.id === activeThreadId) ?? threads[0];
 
-  // Hydrate any dishIds referenced in chat history through src/api/
+  // Batch-hydrate dishIds referenced in chat history in ONE request (no N+1, no loop)
   useEffect(() => {
-    const ids = new Set<string>();
+    const missingIds = new Set<string>();
     for (const msg of activeThread?.messages ?? []) {
       for (const id of msg.dishIds ?? []) {
-        if (!dishCache[id]) ids.add(id);
+        if (!dishCache[id] && !requestedDishIdsRef.current.has(id)) {
+          missingIds.add(id);
+        }
       }
     }
-    if (ids.size === 0) return;
+    if (missingIds.size === 0) return;
+
+    const batch = Array.from(missingIds);
+    for (const id of batch) requestedDishIdsRef.current.add(id);
+
+    setHydratingIds((prev) => {
+      const next = { ...prev };
+      for (const id of batch) next[id] = true;
+      return next;
+    });
 
     let cancelled = false;
-    Promise.all(
-      Array.from(ids).map((id) => getDishById(id, user.lat, user.lng)),
-    ).then((results) => {
+    getDishesByIds(batch).then((dishes) => {
       if (cancelled) return;
-      const additions: Record<string, Dish> = {};
-      for (const d of results) {
-        if (d) additions[d.id] = d;
+      if (dishes.length > 0) {
+        setDishCache((prev) => {
+          const next = { ...prev };
+          for (const d of dishes) next[d.id] = d;
+          return next;
+        });
       }
-      if (Object.keys(additions).length > 0) {
-        setDishCache((prev) => ({ ...prev, ...additions }));
-      }
+      setHydratingIds((prev) => {
+        const next = { ...prev };
+        for (const id of batch) delete next[id];
+        return next;
+      });
     });
 
     return () => {
       cancelled = true;
     };
-  }, [activeThread?.messages, dishCache, user.lat, user.lng]);
+  }, [activeThread?.messages, dishCache]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -154,6 +175,7 @@ export function ChatView({
   const handleSend = async (
     rawText?: string,
     confirmAction?: 'confirm' | 'cancel',
+    replaceErrorMsgId?: string,
   ) => {
     const content = (
       rawText ??
@@ -163,12 +185,18 @@ export function ChatView({
           ? 'cancel'
           : input)
     ).trim();
-    if (!content || streaming || !activeThread) return;
+    if (!content || sendingRef.current || streaming || !activeThread) return;
 
-    if (!confirmAction) setInput('');
+    // Synchronous single-flight lock prevents double sends before React re-renders
+    sendingRef.current = true;
+    if (!confirmAction && !replaceErrorMsgId) setInput('');
     setStreaming(true);
 
     const isFirstMessage = activeThread.messages.length === 0;
+    const baseMessages = replaceErrorMsgId
+      ? activeThread.messages.filter((m) => m.id !== replaceErrorMsgId)
+      : activeThread.messages;
+
     const userMsg: ChatMessage = {
       id: `msg-u-${Date.now()}`,
       role: 'user',
@@ -187,11 +215,21 @@ export function ChatView({
       isStreaming: true,
     };
 
-    let workingMessages: ChatMessage[] = [
-      ...activeThread.messages,
-      userMsg,
-      placeholderAssistant,
-    ];
+    let workingMessages: ChatMessage[] = replaceErrorMsgId
+      ? [...baseMessages, placeholderAssistant]
+      : [...baseMessages, userMsg, placeholderAssistant];
+    if (replaceErrorMsgId) {
+      setErrorMsgIds((prev) => {
+        const next = { ...prev };
+        delete next[replaceErrorMsgId];
+        return next;
+      });
+      setRetryPayloads((prev) => {
+        const next = { ...prev };
+        delete next[replaceErrorMsgId];
+        return next;
+      });
+    }
 
     const pushWorking = (nextTitle?: string) => {
       const updated = threads.map((t) =>
@@ -253,6 +291,10 @@ export function ChatView({
         } else if (event.type === 'error') {
           sawError = true;
           setErrorMsgIds((prev) => ({ ...prev, [assistantMsgId]: true }));
+          setRetryPayloads((prev) => ({
+            ...prev,
+            [assistantMsgId]: { text: content, confirmAction },
+          }));
           workingMessages = workingMessages.map((m) =>
             m.id === assistantMsgId
               ? {
@@ -280,20 +322,12 @@ export function ChatView({
             setSuggestedReplies(event.suggestedReplies);
           }
           pushWorking(event.threadTitle);
-          const persisted = await saveChatMessages(
-            activeThread.id,
-            workingMessages,
-            event.threadTitle,
-          ).catch(() => null);
-          if (persisted) {
-            onThreadsChange(persisted);
-          }
 
           if (event.cartChanged) {
-            await onRefreshCart();
+            void onRefreshCart();
           }
           if (event.orderPlacedIds && event.orderPlacedIds.length > 0) {
-            await onRefreshOrders();
+            void onRefreshOrders();
           }
         }
       }
@@ -304,9 +338,19 @@ export function ChatView({
           delete next[assistantMsgId];
           return next;
         });
+        setRetryPayloads((prev) => {
+          if (!prev[assistantMsgId]) return prev;
+          const next = { ...prev };
+          delete next[assistantMsgId];
+          return next;
+        });
       }
     } catch (err) {
       setErrorMsgIds((prev) => ({ ...prev, [assistantMsgId]: true }));
+      setRetryPayloads((prev) => ({
+        ...prev,
+        [assistantMsgId]: { text: content, confirmAction },
+      }));
       workingMessages = workingMessages.map((m) =>
         m.id === assistantMsgId
           ? {
@@ -321,6 +365,7 @@ export function ChatView({
       );
       pushWorking();
     } finally {
+      sendingRef.current = false;
       setStreaming(false);
     }
   };
@@ -382,6 +427,26 @@ export function ChatView({
           </button>
         </div>
 
+        {/* Always-visible Active Diet & Allergen Safety Strip */}
+        <div className="px-3 sm:px-5 py-1.5 bg-[#fcfbf9] border-b border-[#e8e2da] flex items-center gap-2 text-[11px] sm:text-xs text-[#66605a] shrink-0 overflow-x-auto no-scrollbar">
+          <ShieldCheck className="h-3.5 w-3.5 text-[#1f6f4a] shrink-0" />
+          <span className="font-semibold text-[#1a1816] whitespace-nowrap">
+            {formatDietLabel(user.diet)}
+          </span>
+          <span className="text-[#d8d0c7]">·</span>
+          <span className="whitespace-nowrap">
+            {user.allergens.length > 0
+              ? `No ${user.allergens.join(', ')}`
+              : 'No allergens set'}
+          </span>
+          <span className="text-[#d8d0c7]">·</span>
+          <span className="whitespace-nowrap">{user.city}</span>
+          <span className="text-[#d8d0c7]">·</span>
+          <span className="whitespace-nowrap tabular-nums">
+            Budget {formatRupees(user.defaultBudget)}
+          </span>
+        </div>
+
         {/* Scrollable Conversation Area */}
         <div className="flex-1 min-h-0 overflow-y-auto bg-[#fcfbf9]">
           <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5">
@@ -403,8 +468,9 @@ export function ChatView({
                     <button
                       key={question}
                       type="button"
+                      disabled={streaming}
                       onClick={() => void handleSend(question)}
-                      className="p-3.5 rounded-2xl bg-white hover:bg-[#fdf1ef] hover:text-[#e2372a] text-sm font-medium text-[#1a1816] border border-[#e8e2da] hover:border-[#f5c7c2] transition-colors flex items-center justify-between gap-3"
+                      className="p-3.5 rounded-2xl bg-white hover:bg-[#fdf1ef] hover:text-[#e2372a] disabled:opacity-50 text-sm font-medium text-[#1a1816] border border-[#e8e2da] hover:border-[#f5c7c2] transition-colors flex items-center justify-between gap-3"
                     >
                       <span>{question}</span>
                       <ChevronRight className="h-4 w-4 text-[#8c847c] shrink-0" />
@@ -425,25 +491,44 @@ export function ChatView({
                     <div className="mb-1.5 w-full space-y-1">
                       {msg.toolCalls.map((tc) => {
                         const open = expandedTools[tc.id];
+                        const isModelSwitch = tc.call.startsWith('model:');
                         return (
                           <button
                             key={tc.id}
                             type="button"
                             onClick={() => toggleToolDetail(tc.id)}
-                            className="w-full text-left px-3 py-1.5 rounded-lg bg-white border border-[#e8e2da] hover:bg-[#f8f6f3] font-mono text-[11px] text-[#66605a] flex items-center justify-between gap-2 transition-colors"
+                            className={`w-full text-left px-3 py-1.5 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-2 transition-colors ${
+                              isModelSwitch
+                                ? 'bg-amber-50 border-amber-200 hover:bg-amber-100/70 text-amber-900'
+                                : 'bg-white border-[#e8e2da] hover:bg-[#f8f6f3] text-[#66605a]'
+                            }`}
                           >
                             <span className="inline-flex items-center gap-1.5 truncate">
-                              <Terminal className="h-3 w-3 text-[#8c847c] shrink-0" />
+                              <Terminal
+                                className={`h-3 w-3 shrink-0 ${
+                                  isModelSwitch
+                                    ? 'text-amber-600'
+                                    : 'text-[#8c847c]'
+                                }`}
+                              />
                               <span className="truncate">{tc.call}</span>
                             </span>
-                            <span className="inline-flex items-center gap-1 text-[#1a1816] font-medium shrink-0">
+                            <span
+                              className={`inline-flex items-center gap-1 font-medium shrink-0 ${
+                                isModelSwitch
+                                  ? 'text-amber-900'
+                                  : 'text-[#1a1816]'
+                              }`}
+                            >
                               <span>
                                 → {open ? tc.result : tc.result.split('·')[0].trim()}
                               </span>
                               <ChevronDown
-                                className={`h-3 w-3 text-[#8c847c] transition-transform ${
-                                  open ? 'rotate-180' : ''
-                                }`}
+                                className={`h-3 w-3 transition-transform ${
+                                  isModelSwitch
+                                    ? 'text-amber-600'
+                                    : 'text-[#8c847c]'
+                                } ${open ? 'rotate-180' : ''}`}
                               />
                             </span>
                           </button>
@@ -469,14 +554,49 @@ export function ChatView({
                         aria-hidden="true"
                       />
                     )}
+                    {errorMsgIds[msg.id] && retryPayloads[msg.id] && (
+                      <div className="mt-2">
+                        <button
+                          type="button"
+                          disabled={streaming}
+                          onClick={() => {
+                            const retry = retryPayloads[msg.id];
+                            if (!retry) return;
+                            void handleSend(
+                              retry.text,
+                              retry.confirmAction,
+                              msg.id,
+                            );
+                          }}
+                          className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-white border border-[#f5c7c2] text-[#a32218] hover:bg-[#fae2de] disabled:opacity-50 text-xs font-semibold transition-colors"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Retry
+                        </button>
+                      </div>
+                    )}
                   </div>
 
-                  {/* Compact horizontal dish recommendations */}
+                  {/* Compact horizontal dish recommendations with skeleton loading state */}
                   {msg.dishIds && msg.dishIds.length > 0 && (
                     <div className="mt-2.5 w-full space-y-2">
                       {msg.dishIds.map((dishId) => {
                         const dish = dishCache[dishId];
-                        if (!dish) return null;
+                        if (!dish) {
+                          if (!hydratingIds[dishId]) return null;
+                          return (
+                            <div
+                              key={dishId}
+                              className="bg-white rounded-2xl border border-[#e8e2da] p-2.5 flex items-center gap-3"
+                            >
+                              <div className="h-16 w-20 rounded-xl bg-[#f2eee9] animate-pulse shrink-0" />
+                              <div className="flex-1 space-y-2">
+                                <div className="h-3 w-1/3 rounded bg-[#f2eee9] animate-pulse" />
+                                <div className="h-4 w-2/3 rounded bg-[#f2eee9] animate-pulse" />
+                              </div>
+                            </div>
+                          );
+                        }
                         const qty =
                           cart.items.find((item) => item.dishId === dish.id)
                             ?.quantity ?? 0;

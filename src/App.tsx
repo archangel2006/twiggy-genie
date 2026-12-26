@@ -25,6 +25,7 @@ import {
   updateCartItemQuantity,
   updateMe,
 } from './api';
+import { getAuthToken } from './api/httpClient';
 import { AuthOnboarding } from './components/auth/AuthOnboarding';
 import { CartDrawer } from './components/cart/CartDrawer';
 import { ChatView } from './components/chat/ChatView';
@@ -79,30 +80,37 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Initial boot through src/api/
+  // Initial boot through src/api/ — run independent fetches in parallel when token exists
   useEffect(() => {
     let active = true;
     async function bootstrap() {
-      const me = await getMe();
-      if (!active) return;
-      setUser(me);
-      if (me) {
-        const [cartData, orderData, chatData] = await Promise.all([
-          getCart(me).catch(() => EMPTY_CART),
-          listOrders().catch(() => []),
-          listChats().catch(() => []),
-        ]);
-        if (!active) return;
-        let resolvedChats = chatData;
-        if (resolvedChats.length === 0) {
-          const fresh = await createChat('Order ideas').catch(() => null);
-          resolvedChats = fresh ? [fresh] : [];
-        }
-        setCart(cartData);
-        setOrders(orderData);
-        setThreads(resolvedChats);
-        setActiveThreadId(resolvedChats[0]?.id ?? '');
+      const hasToken = Boolean(getAuthToken());
+      if (!hasToken) {
+        if (active) setBooting(false);
+        return;
       }
+      const [me, cartData, orderData, chatData] = await Promise.all([
+        getMe(),
+        getCart().catch(() => EMPTY_CART),
+        listOrders().catch(() => []),
+        listChats().catch(() => []),
+      ]);
+      if (!active) return;
+      if (!me) {
+        setUser(null);
+        setBooting(false);
+        return;
+      }
+      let resolvedChats = chatData;
+      if (resolvedChats.length === 0) {
+        const fresh = await createChat('Order ideas').catch(() => null);
+        resolvedChats = fresh ? [fresh] : [];
+      }
+      setUser(me);
+      setCart(cartData);
+      setOrders(orderData);
+      setThreads(resolvedChats);
+      setActiveThreadId(resolvedChats[0]?.id ?? '');
       setBooting(false);
     }
     void bootstrap();
@@ -238,7 +246,9 @@ export default function App() {
 
   const handleAddDish = async (dish: Dish) => {
     if (!user) return;
-    const result = await addCartItem(dish.id, 1, user);
+    const existingQty =
+      cart.items.find((item) => item.dishId === dish.id)?.quantity ?? 0;
+    const result = await addCartItem(dish.id, 1, user, existingQty);
     setCart(result.cart);
     if (result.error) {
       showToast(result.error);
@@ -402,10 +412,31 @@ export default function App() {
 
   if (booting) {
     return (
-      <div className="min-h-screen bg-[#f8f6f3] flex items-center justify-center">
-        <span className="font-display text-2xl font-semibold text-[#1a1816]">
-          Genie by Twiggy
-        </span>
+      <div className="min-h-screen bg-[#f8f6f3] flex flex-col">
+        <div className="h-14 px-4 sm:px-6 bg-white border-b border-[#e8e2da] flex items-center justify-between">
+          <span className="font-display text-xl font-semibold text-[#1a1816]">
+            Genie by Twiggy
+          </span>
+          <div className="flex items-center gap-2">
+            <div className="h-8 w-20 rounded-lg bg-[#f2eee9] animate-pulse" />
+            <div className="h-8 w-16 rounded-lg bg-[#f2eee9] animate-pulse" />
+          </div>
+        </div>
+        <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
+          <div className="h-10 w-full max-w-md rounded-xl bg-[#e8e2da]/70 animate-pulse" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-white rounded-2xl border border-[#e8e2da] p-3 space-y-3"
+              >
+                <div className="h-36 rounded-xl bg-[#f2eee9] animate-pulse" />
+                <div className="h-4 w-3/4 rounded bg-[#f2eee9] animate-pulse" />
+                <div className="h-3 w-1/2 rounded bg-[#f2eee9] animate-pulse" />
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
     );
   }

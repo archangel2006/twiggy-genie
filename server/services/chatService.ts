@@ -139,15 +139,77 @@ export async function listChats(
     byChat.set(row.chat_id, arr);
   }
 
+  const pendingIds = Array.from(
+    new Set(
+      chatRes.rows
+        .filter(
+          (r) =>
+            Boolean(r.pending_confirmation_id) &&
+            r.pending_confirm_state !== 'none',
+        )
+        .map((r) => r.pending_confirmation_id!),
+    ),
+  );
+
+  const previewMap = new Map<
+    string,
+    {
+      confirmation_id: string;
+      total: number;
+      expires_at: Date | string;
+      used_at: Date | string | null;
+    }
+  >();
+  if (pendingIds.length > 0) {
+    const prevRes = await db.query<{
+      confirmation_id: string;
+      total: number;
+      expires_at: Date | string;
+      used_at: Date | string | null;
+    }>(
+      `SELECT confirmation_id, total, expires_at, used_at
+         FROM previews
+        WHERE user_id = $1 AND confirmation_id = ANY($2::text[])`,
+      [userId, pendingIds],
+    );
+    for (const p of prevRes.rows) {
+      previewMap.set(p.confirmation_id, p);
+    }
+  }
+
+  const nowMs = Date.now();
   const threads: ChatThread[] = [];
   for (const row of chatRes.rows) {
+    let pendingConfirmation: ChatConfirmPayload | null = null;
+    if (
+      row.pending_confirmation_id &&
+      row.pending_confirm_state !== 'none'
+    ) {
+      const preview = previewMap.get(row.pending_confirmation_id);
+      if (
+        preview &&
+        !preview.used_at &&
+        new Date(preview.expires_at).getTime() > nowMs
+      ) {
+        pendingConfirmation = {
+          confirmationId: preview.confirmation_id,
+          total: preview.total,
+          eta: 0,
+          itemCount: 0,
+          requiresHighValueConfirmation: preview.total > 2000,
+          state: row.pending_confirm_state,
+          expiresAt: new Date(preview.expires_at).toISOString(),
+        };
+      }
+    }
+
     threads.push({
       id: row.id,
       title: row.title,
       updatedAt: formatTimeLabel(row.updated_at),
       messages: byChat.get(row.id) ?? [],
       lastOrderId: row.last_order_id,
-      pendingConfirmation: await resolvePendingConfirmPayload(db, row),
+      pendingConfirmation,
     });
   }
   return threads;

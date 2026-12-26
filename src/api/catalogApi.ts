@@ -113,18 +113,28 @@ export async function searchDishes(
   };
 }
 
+export async function getDishesByIds(dishIds: string[]): Promise<Dish[]> {
+  const unique = Array.from(new Set(dishIds.filter(Boolean))).slice(0, 100);
+  if (unique.length === 0) return [];
+  try {
+    const qs = new URLSearchParams({
+      ids: unique.join(','),
+      limit: String(unique.length),
+    });
+    const res = await apiRequest<DishSearchResponse>(
+      `/api/dishes?${qs.toString()}`,
+    );
+    return res.dishes.map(attachDishImage);
+  } catch {
+    return [];
+  }
+}
+
 export async function getDishById(
   dishId: string,
   _lat?: number,
   _lng?: number,
 ): Promise<Dish | null> {
-  try {
-    const res = await apiRequest<DishSearchResponse>(
-      `/api/dishes?query=${encodeURIComponent(dishId)}&limit=10`,
-    );
-    const exact = res.dishes.find((d) => d.id === dishId);
-    return exact ? attachDishImage(exact) : null;
-  } catch {
-    return null;
-  }
+  const dishes = await getDishesByIds([dishId]);
+  return dishes.find((d) => d.id === dishId) ?? null;
 }

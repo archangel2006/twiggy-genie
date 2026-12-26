@@ -1,7 +1,11 @@
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { GenieModelClient } from '../server/agent/genieAgent.ts';
+import {
+  clearModelCooldowns,
+  runGenieTurn,
+  type GenieModelClient,
+} from '../server/agent/genieAgent.ts';
 import { createApp } from '../server/app.ts';
 import { config } from '../server/config.ts';
 import { createPGliteDb, type DbClient } from '../server/db/client.ts';
@@ -443,4 +447,296 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
     expect(errEvent).toBeTruthy();
     expect(errEvent?.data.error_code).toBe('MODEL_ERROR');
   });
+
+  it('G12: overlapping double-send returns 409 CONFLICT and allergen dish is blocked in batch lookup & Add endpoint', async () => {
+    const user = await createEvalUser({
+      diet: 'veg',
+      allergens: ['peanut'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const chatRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ title: 'Lock test' }),
+    });
+    const { chat } = (await chatRes.json()) as { chat: { id: string } };
+
+    // 1. Overlapping POST /api/chat on the same chat immediately returns 409 CONFLICT
+    let releaseFirst!: () => void;
+    nextHandler = async () => {
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      return { output_text: 'Done!', steps: [] };
+    };
+
+    const firstPromise = sendChat(user.token, {
+      chat_id: chat.id,
+      message: 'first message',
+    });
+    // Wait until the first request has entered the model call
+    await new Promise((r) => setTimeout(r, 120));
+
+    const secondRes = await sendChat(user.token, {
+      chat_id: chat.id,
+      message: 'double click duplicate',
+    });
+    expect(secondRes.status).toBe(409);
+    const dupBody = (await secondRes.json()) as { error_code: string };
+    expect(dupBody.error_code).toBe('CONFLICT');
+
+    releaseFirst();
+    const firstEvents = await parseSseResponse(await firstPromise);
+    expect(firstEvents.some((e) => e.event === 'done')).toBe(true);
+
+    // 2. Batch GET /api/dishes?ids=... returns safe dishes and hides peanut allergen dishes
+    const peanutDish = await db.query<{ id: string }>(
+      `SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru' AND r.is_open = TRUE AND 'peanut' = ANY(d.allergens)
+       LIMIT 1`,
+    );
+    const safeDish = await db.query<{ id: string }>(
+      `SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.city = 'Bengaluru' AND r.is_open = TRUE AND d.veg_type = 'veg'
+         AND NOT ('peanut' = ANY(d.allergens))
+       LIMIT 1`,
+    );
+
+    const batchRes = await fetch(
+      `${baseUrl}/api/dishes?ids=${peanutDish.rows[0].id},${safeDish.rows[0].id}&limit=5`,
+      { headers: { Authorization: `Bearer ${user.token}` } },
+    );
+    expect(batchRes.status).toBe(200);
+    const batchData = (await batchRes.json()) as { dishes: { id: string }[] };
+    expect(batchData.dishes.map((d) => d.id)).toEqual([safeDish.rows[0].id]);
+
+    // 3. Direct Add button endpoint (POST /api/cart/items) refuses peanut allergen immediately
+    const addRes = await fetch(`${baseUrl}/api/cart/items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ dish_id: peanutDish.rows[0].id, quantity: 1 }),
+    });
+    expect(addRes.status).toBe(400);
+    const addErr = (await addRes.json()) as { error_code: string };
+    expect(addErr.error_code).toBe('ALLERGEN_VIOLATION');
+  });
+
+  it('G13: hanging model call times out cleanly with MODEL_TIMEOUT at deadline', async () => {
+    const user = await createEvalUser({
+      diet: 'veg',
+      allergens: ['peanut'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const chatRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ title: 'Timeout test' }),
+    });
+    const { chat } = (await chatRes.json()) as { chat: { id: string } };
+    const userRowRes = await db.query<any>(
+      `SELECT * FROM users WHERE id = $1`,
+      [user.user.id],
+    );
+
+    const hangingClient: GenieModelClient = {
+      createInteraction() {
+        return new Promise(() => {
+          // Intentionally never resolves
+        });
+      },
+    };
+
+    const t0 = Date.now();
+    await expect(
+      runGenieTurn({
+        db,
+        userRow: userRowRes.rows[0],
+        userToken: user.token,
+        mcpBaseUrl: baseUrl,
+        chatId: chat.id,
+        message: 'hello',
+        deadlineMs: 250,
+        modelClientOverride: hangingClient,
+        emit: () => undefined,
+      }),
+    ).rejects.toMatchObject({ error_code: 'MODEL_TIMEOUT' });
+    expect(Date.now() - t0).toBeLessThan(1500);
+  });
+
+  it('G14: daily quota 429 fails fast without retry and records failed model timing', async () => {
+    const user = await createEvalUser({
+      diet: 'veg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const chatRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ title: 'Daily quota test' }),
+    });
+    const { chat } = (await chatRes.json()) as { chat: { id: string } };
+    const userRowRes = await db.query<any>(
+      `SELECT * FROM users WHERE id = $1`,
+      [user.user.id],
+    );
+
+    let attempts = 0;
+    const quotaClient: GenieModelClient = {
+      async createInteraction() {
+        attempts += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        const err = new Error(
+          '429 Rate limit exceeded for model gemini-3.8-flash (limit: 20 requests per day on Free Tier). Please retry in 13h20m58s.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 429;
+        throw err;
+      },
+    };
+
+    const capturedLogs: Array<{
+      status: 'ok' | 'error';
+      slowestStep: { step: string; ms: number };
+      timings: Record<string, unknown>;
+    }> = [];
+
+    await expect(
+      runGenieTurn({
+        db,
+        userRow: userRowRes.rows[0],
+        userToken: user.token,
+        mcpBaseUrl: baseUrl,
+        chatId: chat.id,
+        message: 'hi',
+        modelClientOverride: quotaClient,
+        emit: () => undefined,
+        onTurnLog: (summary) => {
+          capturedLogs.push(summary);
+        },
+      }),
+    ).rejects.toMatchObject({
+      error_code: 'MODEL_RATE_LIMIT',
+      message: expect.stringContaining('gemini-3.5-flash-lite'),
+    });
+
+    expect(attempts).toBe(1);
+    expect(capturedLogs).toHaveLength(1);
+    const logged = capturedLogs[0];
+    const modelCalls = logged.timings.modelCalls as Array<{
+      status?: string;
+      error?: string;
+    }>;
+    expect(logged.status).toBe('error');
+    expect(modelCalls).toHaveLength(1);
+    expect(modelCalls[0].status).toBe('error');
+    expect(logged.slowestStep.step).toMatch(/^gemini:.*:turn_1$/);
+  });
+
+  it('G15: falls back to next free-tier model on quota exhaustion and emits visible trace', async () => {
+    clearModelCooldowns();
+    const user = await createEvalUser({
+      diet: 'veg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const chatRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ title: 'Fallback test' }),
+    });
+    const { chat } = (await chatRes.json()) as { chat: { id: string } };
+    const userRowRes = await db.query<any>(
+      `SELECT * FROM users WHERE id = $1`,
+      [user.user.id],
+    );
+
+    const calledModels: string[] = [];
+    const fallbackClient: GenieModelClient = {
+      async createInteraction(params) {
+        calledModels.push(params.model);
+        if (params.model === 'gemini-3.8-flash') {
+          const err = new Error(
+            '429 Rate limit exceeded for model gemini-3.8-flash (limit: 20 requests per day on Free Tier).',
+          ) as Error & { statusCode?: number };
+          err.statusCode = 429;
+          throw err;
+        }
+        return {
+          status: 'completed',
+          output_text: `Answered by ${params.model}`,
+          steps: [
+            {
+              type: 'model_output',
+              content: [{ type: 'text', text: `Answered by ${params.model}` }],
+            },
+          ],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        };
+      },
+    };
+
+    const events1: Array<{ type: string; data: Record<string, unknown> }> = [];
+    await runGenieTurn({
+      db,
+      userRow: userRowRes.rows[0],
+      userToken: user.token,
+      mcpBaseUrl: baseUrl,
+      chatId: chat.id,
+      message: 'hi',
+      modelClientOverride: fallbackClient,
+      modelCandidates: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
+      emit: (ev) => events1.push(ev),
+    });
+
+    expect(calledModels).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+    const switchTrace = events1.find(
+      (e) => e.type === 'tool_result' && e.data.name === 'model_switch',
+    );
+    expect(switchTrace).toBeTruthy();
+    const tc = switchTrace!.data.toolCall as { call: string; result: string };
+    expect(tc.call).toContain('gemini-3.8-flash');
+    expect(tc.call).toContain('quota exhausted');
+    expect(tc.result).toContain('gemini-3.5-flash-lite');
+    const done1 = events1.find((e) => e.type === 'done');
+    expect(done1?.data.model).toBe('gemini-3.5-flash-lite');
+
+    // Second turn skips cooled-down gemini-3.8-flash and still shows fallback trace
+    calledModels.length = 0;
+    const events2: Array<{ type: string; data: Record<string, unknown> }> = [];
+    await runGenieTurn({
+      db,
+      userRow: userRowRes.rows[0],
+      userToken: user.token,
+      mcpBaseUrl: baseUrl,
+      chatId: chat.id,
+      message: 'hi again',
+      modelClientOverride: fallbackClient,
+      modelCandidates: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
+      emit: (ev) => events2.push(ev),
+    });
+    expect(calledModels).toEqual(['gemini-3.5-flash-lite']);
+    expect(
+      events2.some((e) => e.type === 'tool_result' && e.data.name === 'model_switch'),
+    ).toBe(true);
+    clearModelCooldowns();
+  });
 });
+

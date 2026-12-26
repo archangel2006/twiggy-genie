@@ -372,6 +372,7 @@ export type ApiErrorCode =
   | 'GEMINI_KEY_MISSING'
   | 'MODEL_RATE_LIMIT'
   | 'MODEL_ERROR'
+  | 'MODEL_TIMEOUT'
   | 'RATE_LIMITED';
 
 export type SafetyEventAction = 'blocked' | 'removed' | 'profile_changed';
