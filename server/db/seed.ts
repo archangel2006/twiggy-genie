@@ -139,10 +139,12 @@ export async function seedDatabase(
   };
 }
 
-// Allow running directly via `npm run seed`
+// Allow running directly via `npm run seed` (never trigger when bundled into server.js)
+const entryArg = process.argv[1] ? path.resolve(process.argv[1]) : '';
 const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  Boolean(entryArg) &&
+  entryArg === fileURLToPath(import.meta.url) &&
+  /^seed\.(ts|js|mjs|cjs)$/.test(path.basename(entryArg));
 
 if (isDirectRun) {
   const db = getDb();

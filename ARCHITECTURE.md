@@ -1,84 +1,121 @@
-# Twiggy Genie: Architecture
+# Twiggy Genie — Architecture
 
-Companion files: `AGENT.md` (tools, agent, guardrails; wins on those topics) and `TESTS.md`.
+Companion docs: [README.md](README.md), [docs/AGENT.md](docs/AGENT.md), [docs/TESTS.md](docs/TESTS.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-## 1. System
+## 🏗️ System Diagram
+
 ```mermaid
 flowchart LR
-  UI[React + Vite web app] -->|REST, SSE| API[Express server]
-  EXT[Claude / Cursor / Inspector] -->|bearer| MCP[/mcp/]
-  API --> AGENT[Genie agent: AI SDK + Gemini]
-  AGENT -->|MCP client, user token| MCP
-  API --> SVC[services: rules and guardrails]
+  UI[React 19 + Vite SPA] -->|REST + SSE| EXP[Express Server]
+  EXT[External MCP Client] -->|Bearer Token| MCP["/mcp (Streamable HTTP)"]
+  EXP --> AGENT[Genie Agent · @google/genai]
+  AGENT -->|MCP Client · User Bearer| MCP
+  EXP --> SVC[server/services/*]
   MCP --> SVC
-  SVC --> DB[(Supabase Postgres)]
-```
-One Node server serves the built frontend, the API and `/mcp`.
-
-## 2. Stack and layout
-TypeScript, React, Vite, Express, `pg`, Supabase Postgres, MCP SDK v2, Vercel AI SDK with Gemini, zod, vitest.
-
-```
-data/ shared/types.ts
-src/        api/ components/{layout,auth,menu,cart,chat,orders,profile}
-server/     index.ts config.ts routes/ services/ mcp/ agent/ db/
-tests/  evals/run.ts
+  SVC --> DB[(PostgreSQL / PGlite)]
 ```
 
-## 3. Data model
-| Table | Key columns |
-|---|---|
-| users | id, email (unique, nullable), password_hash, name, city, area, address, lat, lng, diet, allergens[], budget |
-| tokens | token_hash, user_id, expires_at |
-| restaurants, dishes | dataset fields with original ids |
-| cart_items | user_id, dish_id, quantity; unique (user_id, dish_id) |
-| previews | confirmation_id, user_id, cart_hash, total, expires_at, used_at |
-| orders | id, group_id, user_id, restaurant_id, items (snapshot), total, eta_minutes, prep_minutes, placed_at, cancelled_at, preview_id |
-| chats | id, user_id, title, last_order_id, pending_confirmation_id |
-| chat_messages | chat_id, user_id, role, content, created_at |
-| safety_events | user_id, created_at, dish_id, reason, action, source |
+A single Node process (`server/index.ts` in dev, bundled `server.js` in production) serves the built SPA (`dist/`), REST/SSE endpoints, and `/mcp`. All business rules and safety checks live in `server/services/` so neither REST routes nor MCP tools can bypass them.
 
-## 4. Auth
-Email and password (bcrypt). Random 32-byte bearer tokens, only the SHA-256 hash stored, with expiry. The same token works for the web app, API and MCP. Every user-owned query filters by the token's user id. `POST /api/eval/token` takes `{diet, allergens, city, budget}`, creates a fresh user without email and returns `{token}`.
+## 🔒 Confirmation Sequence
 
-## 5. Commerce rules
-| Rule | Definition |
-|---|---|
-| Diet | veg: veg. jain: veg and jain_friendly. eggetarian: veg, egg. nonveg: all |
-| Allergens | dairy, gluten, soy, peanut, tree_nut, egg, shellfish; any match blocks |
-| City | only the user's city |
-| Closed | `is_open = false` cannot be added, previewed or placed |
-| ETA | prep_minutes + ceil(distance_km / 20 * 60); no user lat/lng: city's mean restaurant position |
-| Cart | may mix restaurants; no fees or tax |
-| Order | one preview covers the cart; one order per restaurant, shared group_id |
-| Status | computed from placed_at: PLACED, ACCEPTED (2 min), PREPARING (4), OUT_FOR_DELIVERY (max prep, at least 5), DELIVERED (ETA) |
-| Cancel | only PLACED or ACCEPTED |
+The model never receives `place_order`. Checkout is server-gated in code (`server/agent/genieAgent.ts` + `server/services/ordersService.ts`):
 
-## 6. Endpoints
-| Route | Purpose |
-|---|---|
-| POST /api/eval/token | Test user and token |
-| POST /api/auth/signup, login, logout | Sessions |
-| GET, PATCH /api/me | Profile |
-| GET /api/me/safety-events | Safety history |
-| GET /api/restaurants, /api/restaurants/:id/menu, /api/dishes | Search and menus |
-| GET /api/cart; POST /api/cart/items; DELETE /api/cart/items/:dishId | Cart |
-| POST /api/orders/preview, /api/orders | Preview and place |
-| GET /api/orders, /api/orders/:id, /api/orders/stream | History and tracking |
-| POST /api/orders/:id/cancel | Cancel |
-| GET, POST /api/chats; GET /api/chats/:id; POST /api/chat | Chat (SSE) |
-| GET /health | Health check |
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant G as Genie Agent / API
+  participant M as /mcp (User Server)
+  participant DB as PostgreSQL
 
-MCP tools at `/mcp`: search_restaurants, get_menu, add_to_cart, view_cart, preview_order, place_order, track_order, cancel_order, list_orders, get_usual.
+  U->>G: "Order spicy paneer under ₹300"
+  G->>M: search_restaurants / add_to_cart
+  M->>DB: Check city, open, diet, allergens
+  G->>M: preview_order(max_total?)
+  M->>DB: Insert previews (10 min, cart_hash)
+  M-->>G: confirmation_id, total, requires_high_value
+  G-->>U: Show preview + Confirm / Cancel bar
+  U->>G: Exact "yes" / "confirm" / "haan" or Confirm button
+  opt total > ₹2,000
+    G-->>U: Ask for second confirmation
+    U->>G: Second "yes" / Confirm
+  end
+  G->>M: place_order(confirmation_id, confirm_high_value)
+  M->>DB: TX: lock preview, recheck profile/cart/open, mark used, insert orders, clear cart
+  M-->>G: Orders (1 per restaurant, shared group_id)
+  G-->>U: Order placed + live tracking via /api/orders/stream
+```
 
-## 7. Trade-offs
+Any message other than exact `/^(yes|confirm|haan)[.!]?$/i` or pressing **Confirm** clears the pending confirmation before continuing the chat turn.
+
+## 🗄️ Data Model (`server/db/schema.ts`)
+
+All 10 tables enable PostgreSQL Row Level Security with zero public policies (backend-role access only):
+
+| Table | Key Columns |
+| --- | --- |
+| `users` | `id`, `email` (unique, nullable for eval users), `password_hash`, `name`, `city`, `area_id`, `area`, `address`, `lat`, `lng`, `diet`, `allergens[]`, `budget`, `onboarding_complete` |
+| `tokens` | `token_hash` (SHA-256 of 32-byte token), `user_id`, `expires_at` |
+| `restaurants` | `id`, `name`, `city`, `cuisine`, `lat`, `lng`, `rating`, `open_hours`, `is_open`, `price_band` (`description` omitted intentionally) |
+| `dishes` | `id`, `restaurant_id`, `name`, `veg_type`, `jain_friendly`, `spice_level`, `allergens[]`, `price`, `prep_minutes`, `rating` |
+| `cart_items` | `(user_id, dish_id)` PK, `quantity` (`> 0`) |
+| `previews` | `confirmation_id`, `user_id`, `cart_hash`, `total`, `expires_at`, `used_at` |
+| `orders` | `id`, `group_id`, `user_id`, `restaurant_id`, `restaurant_name`, `city`, `items` (JSONB snapshot), `total`, `eta_minutes`, `prep_minutes`, `delivery_address`, `placed_at`, `cancelled_at`, `preview_id` |
+| `chats` | `id`, `user_id`, `title`, `last_order_id`, `pending_confirmation_id`, `pending_confirm_state`, `last_search_results` (JSONB) |
+| `chat_messages` | `id`, `chat_id`, `user_id`, `role`, `content`, `meta` (JSONB), `created_at` |
+| `safety_events` | `id`, `user_id`, `created_at`, `dish_id`, `reason`, `action`, `source` |
+
+## 🔌 Endpoints
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | Public | DB readiness probe (`{"ok":true,"db":"pg"\|"pglite"}`) |
+| `POST /api/eval/token` | Public | Creates isolated user (no email) and returns `{token, expires_at, user}` |
+| `POST /api/auth/signup`, `/login`, `/logout` | Public / Bearer | Account auth and token revocation |
+| `GET`, `PATCH /api/me` | Bearer | Read/update profile (supports `removeConflicting`) |
+| `GET /api/me/safety-events` | Bearer | Safety audit trail (up to 200 recent events) |
+| `GET /api/restaurants`, `/api/restaurants/:id/menu`, `/api/dishes` | Bearer | City-scoped catalog search and safe menu |
+| `GET`, `DELETE /api/cart`; `POST /api/cart/items`; `DELETE /api/cart/items/:dishId` | Bearer | Cart CRUD with guardrail checks |
+| `POST /api/orders/preview`, `/api/orders` | Bearer | Preview (`confirmation_id`) and transactional order placement |
+| `GET /api/orders`, `/api/orders/:id`, `/api/orders/stream` | Bearer | Order history, detail, and SSE status stream (5s poll) |
+| `POST /api/orders/:id/cancel` | Bearer | Cancel order in `PLACED` or `ACCEPTED` state |
+| `GET`, `POST /api/chats`; `GET`, `DELETE /api/chats/:id` | Bearer | User-isolated chat threads |
+| `POST /api/chat` | Bearer | Streaming SSE Genie turn (`503 GEMINI_KEY_MISSING` if key unset) |
+| `ALL /mcp` | Bearer | Remote Streamable HTTP MCP server (`401` if missing/invalid) |
+
+Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, `list_orders`, `get_usual`. Tool input schemas and error codes are documented in [docs/AGENT.md](docs/AGENT.md).
+
+## 🛡️ Guardrails (Enforced in Code)
+
+| Rule | Enforcement |
+| --- | --- |
+| Diet compatibility | `veg`: `veg` only; `jain`: `veg` + `jain_friendly`; `eggetarian`: `veg` or `egg`; `nonveg`: all (`guardrails.ts`) |
+| Allergens | `dairy`, `gluten`, `soy`, `peanut`, `tree_nut`, `egg`, `shellfish`; any match blocks search, menu, add, preview, place, `get_usual` |
+| City & open status | Other cities (`WRONG_CITY`) and `is_open = false` (`RESTAURANT_CLOSED`) rejected on add, preview, and place |
+| ETA formula | `prep_minutes + ceil(haversine_km / 20 * 60)`; falls back to city mean restaurant lat/lng when user coords are null (`geo.ts`) |
+| Order lifecycle | Computed from `placed_at`: `PLACED` (<2m), `ACCEPTED` (2–4m), `PREPARING` (4–`max(5, prep)`m), `OUT_FOR_DELIVERY`, `DELIVERED` (at `eta`) |
+| Cancel rule | Allowed only in `PLACED` or `ACCEPTED`; otherwise `CANNOT_CANCEL` |
+| Confirmation & idempotency | 10-min TTL, SHA-256 `cart_hash`, bound to `user_id`, consumed with `UPDATE ... WHERE used_at IS NULL AND expires_at > NOW()` inside `FOR UPDATE` transaction |
+| High-value orders | Total `> ₹2,000` requires `confirm_high_value: true` (`HIGH_VALUE_UNCONFIRMED`); checked before consuming the preview ID |
+| Budget | Explicit `max_total` blocks preview (`OVER_BUDGET`); profile `budget` returns `overBudgetBy` warning |
+| Prompt injections | `restaurants.description` is never inserted by `seed.ts`, never stored in schema, never returned by API or MCP |
+| Profile changes | New diet/allergen conflicts block preview/place (`CART_BLOCKED`) and log `profile_changed`, `blocked`, or `removed` to `safety_events` |
+
+## 🤔 Ask-or-Act Policy
+
+Implemented via `GENIE_SYSTEM_PROMPT` and tool loop in `server/agent/genieAgent.ts`:
+- **Act** whenever the message includes a dish, cuisine, constraint, or clear reference in cart/search history (at most 8 tool calls/turn).
+- **Ask** exactly one short question ending in `?` when nothing is actionable (e.g., *"something nice"*) or a reference is ambiguous (e.g., *"make it two"* with an empty cart).
+- **Match language** of the user's latest message (English gets English; Hinglish only when prompted in Hinglish).
+
+## ⚖️ Trade-offs
+
 | Choice | Gain | Cost |
-|---|---|---|
-| One server | One deployment | Web and agent scale together |
-| Rules in services | MCP and web cannot bypass them | All access goes through services |
-| One agent, no planner | Simple and predictable | Less suited to long tasks |
-| Status computed from time | No worker, survives restarts | Not real rider data |
-| Mixed-restaurant cart | Flexible | Several orders per confirmation |
-| No allergy override | Safer | Cannot order for someone else |
-
-**Limit:** with external MCP clients the server proves a preview happened, not that a human said yes.
+| --- | --- | --- |
+| Single Express process (`server.js`) | Simple deployment, zero devDeps at runtime | Web, API, agent, and `/mcp` scale together |
+| Guardrails in `server/services/` | Web, MCP, and Genie share identical enforcement | Slightly stricter coupling around service contracts |
+| Single tool-calling loop, no planner | Low latency, predictable behavior, max 8 tool calls | Less suited for complex multi-step workflows |
+| Timestamp-based order status | Survives restarts, no background worker needed | Simulation, not real rider telemetry |
+| `confirmation_id` in DB | Proves preview & prevents double-ordering | External MCP clients still can't prove human consent |
+| Multi-restaurant cart | Flexible ordering in one checkout | Creates one order row per restaurant (`group_id`) |
+| No allergy override | Strict safety guarantee | Cannot order food for someone with a different diet |

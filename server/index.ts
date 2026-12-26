@@ -1,11 +1,15 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { config } from './config.ts';
 import { getDb } from './db/client.ts';
 import { runMigrations } from './db/schema.ts';
 import { seedDatabase } from './db/seed.ts';
 import { createApp } from './app.ts';
+
+const isBundledServer =
+  path.basename(fileURLToPath(import.meta.url)) === 'server.js';
 
 async function start() {
   const db = getDb();
@@ -26,7 +30,10 @@ async function start() {
 
   const app = createApp(db);
 
-  if (config.nodeEnv === 'production' && fs.existsSync(config.distDir)) {
+  if (
+    (config.nodeEnv === 'production' || isBundledServer) &&
+    fs.existsSync(config.distDir)
+  ) {
     app.use(express.static(config.distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(config.distDir, 'index.html'));
