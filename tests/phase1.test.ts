@@ -10,13 +10,8 @@ import {
   type Dish,
   type Restaurant,
 } from '../shared/types.ts';
-import { config } from '../server/config.ts';
 import { createApp } from '../server/app.ts';
-import {
-  createPgDb,
-  createPGliteDb,
-  type DbClient,
-} from '../server/db/client.ts';
+import { createPGliteDb, type DbClient } from '../server/db/client.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 import {
   calculateEtaMinutes,
@@ -77,10 +72,8 @@ async function createEvalUser(profile: {
 }
 
 beforeAll(async () => {
-  // Separate isolated test database: TEST_DATABASE_URL if set, else fresh in-memory PGlite (Postgres WASM)
-  db = config.testDatabaseUrl
-    ? createPgDb(config.testDatabaseUrl)
-    : createPGliteDb({ inMemory: true });
+  // Tests always use a fresh isolated in-memory PGlite (Postgres WASM) database, never DATABASE_URL.
+  db = createPGliteDb({ inMemory: true });
 
   await seedDatabase(db);
 

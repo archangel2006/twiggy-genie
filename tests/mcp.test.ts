@@ -6,12 +6,7 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
-import { config } from '../server/config.ts';
-import {
-  createPgDb,
-  createPGliteDb,
-  type DbClient,
-} from '../server/db/client.ts';
+import { createPGliteDb, type DbClient } from '../server/db/client.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 
 let db: DbClient;
@@ -66,9 +61,7 @@ function parseToolJson(result: Awaited<ReturnType<Client['callTool']>>) {
 }
 
 beforeAll(async () => {
-  db = config.testDatabaseUrl
-    ? createPgDb(config.testDatabaseUrl)
-    : createPGliteDb({ inMemory: true });
+  db = createPGliteDb({ inMemory: true });
   await seedDatabase(db);
 
   const app = createApp(db);

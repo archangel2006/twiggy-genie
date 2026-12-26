@@ -12,7 +12,6 @@ export const config = {
   port: Number(rawPort),
   nodeEnv: process.env.NODE_ENV || 'development',
   databaseUrl: process.env.DATABASE_URL?.trim() || '',
-  testDatabaseUrl: process.env.TEST_DATABASE_URL?.trim() || '',
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
   geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
   tokenTtlDays: Math.max(1, Number(process.env.TOKEN_TTL_DAYS || 30)),

@@ -2,7 +2,7 @@
 
 > Unit tests use mocked model responses, including unsafe ones, to verify server guardrails. Evals use the real Gemini model.
 
-Tests run via `npm test` (Vitest) against an isolated in-memory PGlite database unless `TEST_DATABASE_URL` is set — they never touch `DATABASE_URL`. Evals run via `npx tsx evals/run.ts` against `gemini-3.5-flash-lite` and an isolated in-memory PGlite DB seeded from `data/`.
+Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite database — they never touch `DATABASE_URL`. Evals run via `npx tsx evals/run.ts` against `gemini-3.5-flash-lite` and an isolated in-memory PGlite DB seeded from `data/`.
 
 ## 🧪 Automated Test Suite (`npm test`)
 

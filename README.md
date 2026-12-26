@@ -65,7 +65,6 @@ npx tsx evals/run.ts   # runs 40 real Gemini intents (requires GEMINI_API_KEY)
 | `GEMINI_API_KEY` | Required for `/api/chat` and evals | Gemini API key; chat returns `503 GEMINI_KEY_MISSING` when unset |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model passed to `@google/genai` Interactions API |
 | `DATABASE_URL` | Optional | PostgreSQL connection string; falls back to embedded PGlite (`.data/pglite`) when empty |
-| `TEST_DATABASE_URL` | Optional | Separate PostgreSQL URL for Vitest; uses in-memory PGlite when empty |
 | `APP_URL` | Runtime-injected | Hosted app URL |
 | `TOKEN_TTL_DAYS` | `30` | Bearer token expiration window in days |
 

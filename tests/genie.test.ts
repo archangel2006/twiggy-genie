@@ -4,11 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { GenieModelClient } from '../server/agent/genieAgent.ts';
 import { createApp } from '../server/app.ts';
 import { config } from '../server/config.ts';
-import {
-  createPgDb,
-  createPGliteDb,
-  type DbClient,
-} from '../server/db/client.ts';
+import { createPGliteDb, type DbClient } from '../server/db/client.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 
 interface ParsedSseEvent {
@@ -88,9 +84,7 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
   }
 
   beforeAll(async () => {
-    db = config.testDatabaseUrl
-      ? createPgDb(config.testDatabaseUrl)
-      : createPGliteDb({ inMemory: true });
+    db = createPGliteDb({ inMemory: true });
     await seedDatabase(db);
 
     const app = createApp(db, {
