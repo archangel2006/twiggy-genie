@@ -5,7 +5,7 @@ import type {
   UnsafeDishConflict,
   UserProfile,
 } from '../../shared/types';
-import { apiRequest, getAuthToken, setAuthToken } from './httpClient';
+import { ApiClientError, apiRequest, getAuthToken, setAuthToken } from './httpClient';
 
 interface AuthResponse {
   token: string;
@@ -38,8 +38,10 @@ export async function getMe(): Promise<UserProfile | null> {
   try {
     const res = await apiRequest<{ user: UserProfile }>('/api/me');
     return res.user;
-  } catch {
-    setAuthToken(null);
+  } catch (err) {
+    if (err instanceof ApiClientError && err.status === 401) {
+      setAuthToken(null);
+    }
     return null;
   }
 }

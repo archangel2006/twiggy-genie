@@ -293,4 +293,107 @@ describe('Phase 2 (Step 1): MCP Server (/mcp)', () => {
     });
     expect(badToken.status).toBe(401);
   });
+
+  it('M3: concurrent /mcp calls with the same bearer token all succeed without races', async () => {
+    const user = await createEvalToken({
+      diet: 'veg',
+      allergens: ['peanut'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+
+    const clients = await Promise.all(
+      Array.from({ length: 8 }, () => connectMcpClient(user.token)),
+    );
+    try {
+      const results = await Promise.all(
+        clients.map((client, idx) =>
+          idx % 2 === 0
+            ? client.callTool({
+                name: 'search_restaurants',
+                arguments: { max_price: 400, limit: 2 },
+              })
+            : client.callTool({
+                name: 'view_cart',
+                arguments: {},
+              }),
+        ),
+      );
+
+      for (const res of results) {
+        expect(res.isError).toBeFalsy();
+        const payload = parseToolJson(res);
+        expect(payload).toBeTruthy();
+        expect('error_code' in payload).toBe(false);
+      }
+    } finally {
+      await Promise.all(clients.map((c) => c.close()));
+    }
+  });
+
+  it('M4: rate limits login and chat only, never /api/eval/token or /mcp', async () => {
+    // /api/eval/token accepts > 20 rapid requests without 429
+    const evalStatuses = await Promise.all(
+      Array.from({ length: 25 }, () =>
+        fetch(`${baseUrl}/api/eval/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ city: 'Bengaluru', diet: 'veg' }),
+        }).then((r) => r.status),
+      ),
+    );
+    expect(evalStatuses.every((s) => s === 201)).toBe(true);
+
+    // /mcp accepts > 30 rapid requests with one token without 429
+    const user = await createEvalToken({ city: 'Bengaluru', diet: 'veg' });
+    const mcpStatuses = await Promise.all(
+      Array.from({ length: 32 }, () =>
+        fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/list',
+          }),
+        }).then((r) => r.status),
+      ),
+    );
+    expect(mcpStatuses.includes(429)).toBe(false);
+    expect(mcpStatuses.every((s) => s === 200)).toBe(true);
+
+    // POST /api/auth/login hits 429 after 20 attempts for same IP+email
+    let login429 = 0;
+    for (let i = 0; i < 22; i++) {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'ratelimit-test@example.com',
+          password: 'wrong-password',
+        }),
+      });
+      if (r.status === 429) login429++;
+    }
+    expect(login429).toBeGreaterThanOrEqual(2);
+
+    // POST /api/chat hits 429 after 30 attempts for same user
+    let chat429 = 0;
+    for (let i = 0; i < 32; i++) {
+      const r = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${user.token}`,
+        },
+        body: JSON.stringify({ message: '' }),
+      });
+      if (r.status === 429) chat429++;
+    }
+    expect(chat429).toBeGreaterThanOrEqual(2);
+  });
 });

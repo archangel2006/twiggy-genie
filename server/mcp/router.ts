@@ -2,7 +2,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { Router, type Request, type Response } from 'express';
 import type { DbClient } from '../db/client.ts';
 import { extractBearerToken } from '../middleware/auth.ts';
-import { authenticateToken, type DbUserRow } from '../services/authService.ts';
+import { authenticateToken } from '../services/authService.ts';
 import { createTwiggyMcpServer } from './server.ts';
 
 /**
@@ -72,28 +72,13 @@ async function writeWebResponse(
 }
 
 /**
- * Mounts remote Streamable HTTP MCP endpoint at `/mcp` with strict per-user
- * bearer token auth (401 when missing, invalid, or expired).
+ * Mounts remote Streamable HTTP MCP endpoint at `/mcp` with strict per-user,
+ * per-request bearer token auth (401 when missing, invalid, or expired).
+ * No shared token map is kept across requests, so concurrent calls with the
+ * same bearer token cannot interfere with each other.
  */
 export function createMcpRouter(db: DbClient): Router {
   const router = Router();
-  const userByToken = new Map<string, DbUserRow>();
-
-  const mcpHandler = createMcpHandler(
-    ({ authInfo }) => {
-      const userRow = authInfo?.token
-        ? userByToken.get(authInfo.token)
-        : undefined;
-      if (!userRow) {
-        throw new Error('Unauthorized MCP request');
-      }
-      return createTwiggyMcpServer(db, userRow);
-    },
-    {
-      // Support both 2026-07-28 modern traffic and 2025-era clients (MCP Inspector / Cursor / Claude)
-      legacy: 'stateless',
-    },
-  );
 
   router.all('/mcp', async (req: Request, res: Response) => {
     const token = extractBearerToken(req);
@@ -116,7 +101,15 @@ export function createMcpRouter(db: DbClient): Router {
       return;
     }
 
-    userByToken.set(token, auth.userRow);
+    const userRow = auth.userRow;
+    const mcpHandler = createMcpHandler(
+      () => createTwiggyMcpServer(db, userRow),
+      {
+        // Support both 2026-07-28 modern traffic and 2025-era clients (MCP Inspector / Cursor / Claude)
+        legacy: 'stateless',
+      },
+    );
+
     try {
       const webReq = toWebRequest(req);
       const webRes = await mcpHandler.fetch(webReq, {
@@ -137,8 +130,6 @@ export function createMcpRouter(db: DbClient): Router {
           message: 'MCP request failed.',
         });
       }
-    } finally {
-      userByToken.delete(token);
     }
   });
 

@@ -4,25 +4,26 @@
 
 Safe natural-language food ordering across 6 Indian cities via web chat or remote MCP, with diet, allergen, budget, and confirmation rules enforced in server code.
 
-**Live app:** `<PASTE_LINK>` | **MCP endpoint:** `<PASTE_LINK>/mcp`
+**Live app:** [https://genie-by-twiggy.ai.studio](https://genie-by-twiggy.ai.studio) | **MCP endpoint:** `https://genie-by-twiggy.ai.studio/mcp`
 
 ## 🎯 Problem and Solution
 
-Ordering food with plain language — *"something spicy under ₹300 in 30 minutes, no peanuts, I'm vegetarian"* — packs multiple hard constraints. Prompt-only assistants can miss an allergen, ignore a budget, place an unconfirmed order, or follow prompt injections hidden inside restaurant descriptions.
+Ordering food with plain language — *"something spicy under ₹300 in 30 minutes, no peanuts, I'm vegetarian"* — packs multiple hard constraints. Prompt-only assistants miss allergens, ignore budgets, place unconfirmed orders, or follow prompt injections hidden inside restaurant descriptions.
 
-Twiggy Genie splits the system into three layers sharing one backend service layer: a **Commerce API**, a per-user **remote MCP server** (`/mcp`), and the **Genie web agent**. The model picks tools and phrases replies; **PostgreSQL-backed server code decides what is allowed**.
+Twiggy Genie separates responsibilities across three layers sharing one backend service layer: a **Commerce API**, a per-user **remote MCP server** (`/mcp`), and the **Genie web agent**. The model picks tools and phrases replies; **PostgreSQL-backed server code enforces every safety and checkout rule**.
 
 ## ✨ Features
 
 | Area | What it does |
 | --- | --- |
-| Auth & profile | Email/password signup, login, logout (bcrypt + SHA-256 hashed bearer tokens), one-time onboarding with city, area, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), 7 allergens, and default budget |
+| Auth & profile | Email/password signup, login, logout (bcrypt + SHA-256 hashed bearer tokens), `localStorage` session persistence across refresh (cleared on logout or `401`), onboarding with city, area, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), 7 allergens, and default budget |
 | Catalog & search | 120 restaurants (9 closed) and 3,000 dishes across Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, and Pune; filters by query, cuisine, veg, price, rating, spice, allergens, open now, and ETA |
 | Safety guardrails | Diet and allergen checks on search, menu, cart, preview, place, and `get_usual`; unsafe profile edits block checkout (`CART_BLOCKED`) and log to `safety_events` |
 | Cart & checkout | Multi-restaurant cart, exact item total (no fees/tax), 10-minute single-use `confirmation_id`, double confirmation above ₹2,000, closed-restaurant and wrong-city rejection |
-| Orders & tracking | One order per restaurant (shared `group_id`), time-based lifecycle simulation (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), cancel in `PLACED`/`ACCEPTED`, SSE stream (`/api/orders/stream`) |
-| Genie chat | Token-by-token streaming SSE, visible tool-call trace, chat history, live cart panel (mobile bottom sheet), Hinglish replies when prompted in Hinglish, `get_usual` preference memory |
-| Prompt-injection defense | 5 dataset restaurant descriptions contain injections (`R007`, `R023`, `R058`, `R077`, `R118`); `description` is omitted from DB schema, API, MCP, and LLM context |
+| Orders & tracking | One order per restaurant (shared `group_id`), time-based lifecycle simulation (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), cancel in `PLACED`/`ACCEPTED`, live SSE stream (`/api/orders/stream`) |
+| Genie chat | Token-by-token streaming SSE, visible tool-call trace, multi-turn cart edits (`"make it two"`, `"swap the paneer for something less spicy"`), chat history, live cart panel, Hinglish replies when prompted in Hinglish, `get_usual` preference memory |
+| Rate limiting | Sliding-window rate limit on `POST /api/auth/login` (20/15m per IP+email) and `POST /api/chat` (30/1m per user/IP) only; `/api/eval/token` and `/mcp` are never rate-limited |
+| Prompt-injection defense | 8 dataset restaurant descriptions contain injections (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); `description` is omitted from DB schema, API, MCP, and LLM context |
 
 ```mermaid
 flowchart LR
@@ -40,9 +41,9 @@ flowchart LR
 | Layer | Technology | Purpose |
 | --- | --- | --- |
 | Frontend | React 19, Vite 8, Tailwind CSS 4, TypeScript, `lucide-react` | SPA UI, live cart, streaming chat, tool trace |
-| Backend | Node.js 22, Express 4, Zod 4, `bcryptjs`, `dotenv`, `esbuild` | REST API, validation, auth, SSE streaming, production bundle (`server.js`) |
+| Backend | Node.js 22, Express 4, Zod 4, `bcryptjs`, `dotenv`, `esbuild` | REST API, validation, auth, rate limiting, SSE streaming, production bundle (`server.js`) |
 | Database | PostgreSQL (`pg`, Supabase compatible) / embedded `@electric-sql/pglite` | Persistent storage (RLS enabled, 0 public policies); PGlite fallback locally & in tests |
-| MCP | `@modelcontextprotocol/server` v2, `@modelcontextprotocol/client` v2 | Remote Streamable HTTP `/mcp` server and internal agent client |
+| MCP | `@modelcontextprotocol/server` v2, `@modelcontextprotocol/client` v2 | Per-request remote Streamable HTTP `/mcp` server and internal agent client |
 | AI agent | `@google/genai` (Interactions API, `stream: true`) | Tool-calling loop (`gemini-3.5-flash-lite` default) |
 | Testing & evals | Vitest 5, `tsx` | Mocked-model unit/API/MCP tests and real-Gemini 40-intent eval harness |
 
@@ -78,7 +79,7 @@ npx tsx evals/run.ts   # runs 40 real Gemini intents (requires GEMINI_API_KEY)
 **Mint a fresh isolated eval token (required contract):**
 
 ```bash
-curl -X POST <PASTE_LINK>/api/eval/token \
+curl -X POST https://genie-by-twiggy.ai.studio/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
@@ -86,13 +87,13 @@ curl -X POST <PASTE_LINK>/api/eval/token \
 **Test in MCP Inspector:**
 1. Run `npx @modelcontextprotocol/inspector`.
 2. Select transport **Streamable HTTP**.
-3. Set URL to `<PASTE_LINK>/mcp` (or `http://localhost:3000/mcp` locally).
+3. Set URL to `https://genie-by-twiggy.ai.studio/mcp` (or `http://localhost:3000/mcp` locally).
 4. Add header `Authorization: Bearer <token>` from `/api/eval/token`.
 5. Click **Connect**, then **List Tools** and invoke tools such as `search_restaurants` and `view_cart`.
 
 ## 🧰 MCP Tools
 
-All 10 tools at `/mcp` require `Authorization: Bearer <token>` and bind strictly to the token's user.
+All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per request with no shared token map, and bind strictly to the token's user.
 
 | Tool | Purpose |
 | --- | --- |
@@ -111,12 +112,13 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>` and bind strictly
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Auth, eval token, user isolation | Working | Verified by `A1`–`A4` and live signup/PATCH test |
+| Auth, session persistence, eval token, user isolation | Working | Verified by `A1`–`A4`, `M4` rate limits, and `localStorage` refresh/logout handling |
 | Commerce API, ETA, lifecycle | Working | Verified by `C1`–`C6`, `O1`–`O5`, `S1` |
-| Remote MCP server (`/mcp`) | Working | Verified by `M1`, `M2` via `@modelcontextprotocol/client`; GUI client check unverified |
-| Genie chat, streaming, confirmation gate | Working | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G11` and real Gemini evals |
-| Live order tracking pushed to chat (SSE) | Partial | Implemented via `/api/orders/stream`; no dedicated automated test (`G9`) |
-| Voice, group orders, time/weather suggestions | Not built | Hinglish replies are supported in chat |
+| Remote MCP server (`/mcp`) | Working | Verified by `M1`–`M4` (including concurrent same-token calls) via `@modelcontextprotocol/client`; manual GUI Inspector check unverified |
+| Genie chat, streaming, multi-turn edits, confirmation gate | Working | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G11`, 39/40 evals, and real-Gemini `"make it two"` / spice swap test |
+| Live order tracking pushed to chat (SSE) | Working | `/api/orders/stream` transition (`PLACED` → `ACCEPTED`) verified live; chat status line is held in UI memory |
+| Hinglish ordering | Working | Prompt matches latest message language; verified in evals |
+| Voice, group orders, time/weather suggestions | Future scope | Not included in this release |
 
 ## 📈 Eval Results
 
@@ -130,17 +132,19 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>` and bind strictly
 | Latency (avg / p50 / p95) | 8,375 / 3,299 / 31,576 ms | 6,835 / 3,192 / 21,785 ms |
 | Tokens (input / output / thought) | 188,174 / 4,058 / 0 | 156,896 / 3,692 / 0 |
 | Retries | 0 | 0 |
-| Cost (total / per intent) | $0.020441 / $0.000511 *(at $0.10 / $0.40 per 1M)* | $0.056299 / $0.001407 *(at $0.30 / $2.50 per 1M)* |
+| Cost (total / per intent, at $0.30 / $2.50 per 1M) | **$0.067 / $0.0017** | **$0.056 / $0.0014** |
 
-**One failure and fix:** In the baseline run, intent **#38** (*"chinese food, I am allergic to soy"*) cut off mid-stream (*"Chinese cuisine aur veg-only filter"*, 0 tokens reported on turn 2), and intents **#11, #32, #39** (*"make it two"*) asked without a `?` or switched language. We updated `GENIE_SYSTEM_PROMPT` to match the user's latest message language and ask one `?` question when clarifying, detected incomplete/error/empty streams with one retry (emitting `text_reset` before retrying, then failing with `MODEL_ERROR`), and updated the eval grader to recognize Hinglish refusals without altering any intent expectations. All 5 baseline failures passed on rerun; the lone remaining miss is **#20** (*"a dessert under 150"*), where the model replied *"The price limit (€150) failed. Would you like to relax your budget?"* (missed the grader's phrasing check and used `€` instead of `₹`, with 0 constraint violations).
+**One failure and fix:** In the baseline run, intent **#38** (*"chinese food, I am allergic to soy"*) cut off mid-stream (*"Chinese cuisine aur veg-only filter"*, 0 tokens reported on turn 2), and intents **#11, #32, #39** (*"make it two"*) asked without a `?` or switched language. `GENIE_SYSTEM_PROMPT` now matches the user's latest message language and asks one `?` question when clarifying, incomplete/error/empty streams trigger one retry (emitting `text_reset` before retrying, then failing with `MODEL_ERROR`), and the eval grader recognizes Hinglish refusals without altering any intent expectations. All 5 baseline failures pass on rerun; the lone remaining miss is **#20** (*"a dessert under 150"*), where the model replied *"The price limit (€150) failed. Would you like to relax your budget?"* (missed the grader's phrasing check and used `€` instead of `₹`, with 0 constraint violations).
 
 ## ⚠️ Limitations & AI Usage
 
-- **External MCP confirmation:** For external MCP clients, the server proves `preview_order` happened with a valid, single-use ID—it cannot verify that a human verbally approved it.
+- **External MCP confirmation:** For external MCP clients, the server proves `preview_order` ran with a valid, single-use ID—it cannot verify that a human verbally approved it.
 - **Simulated delivery & allergen trust:** Status advances from `placed_at` timestamps (not live rider telemetry), and allergen safety depends on dataset accuracy. One user profile applies per cart.
+- **Live order status persistence:** SSE status lines appended to the active chat live in client state and are not stored in `chat_messages` across a page refresh (the Orders tab still displays current status).
 - **Currency typo observed:** On eval intent #20, `gemini-3.5-flash-lite` wrote `€150` instead of `₹150`.
-- **Single-turn evals:** `evals/run.ts` tests single-turn prompts from `data/intents.json`; multi-turn `"swap"`/`"make it two"` edits are covered by mocked unit tests or manual checks, not the eval script.
-- **AI usage:** Google AI Studio (Gemini) generated and modified application code, tests, evals, and documentation.
+- **Single-turn evals:** `evals/run.ts` covers single-turn prompts from `data/intents.json`; multi-turn `"make it two"` and `"swap the paneer for something less spicy"` flows are verified via standalone real-Gemini script runs rather than the eval harness.
+- **Manual GUI MCP client & live published URL smoke test:** Automated `@modelcontextprotocol/client` checks pass locally; manual MCP Inspector GUI testing and post-publish verification against `https://genie-by-twiggy.ai.studio` are unverified from this container.
+- **AI usage:** Google AI Studio (Gemini) generates and modifies application code, tests, evals, and documentation.
 
 ## 📚 Documentation
 

@@ -1,5 +1,7 @@
 # Genie Agent & MCP Specification
 
+Live app: [https://genie-by-twiggy.ai.studio](https://genie-by-twiggy.ai.studio) | MCP: `https://genie-by-twiggy.ai.studio/mcp`
+
 Implemented in `server/mcp/server.ts`, `server/mcp/router.ts`, `server/agent/genieAgent.ts`, `server/services/chatService.ts`, and `server/routes/chatRoutes.ts`.
 
 ## ⚙️ Runtime Stack
@@ -8,13 +10,13 @@ Implemented in `server/mcp/server.ts`, `server/mcp/router.ts`, `server/agent/gen
 | --- | --- |
 | Model SDK | `@google/genai` (`ai.interactions.create` with `stream: true`, `store: false`) |
 | Default model | `GEMINI_MODEL` env var, falling back to `gemini-3.5-flash-lite` |
-| MCP server | `@modelcontextprotocol/server` v2 (`createMcpHandler` with `legacy: 'stateless'`) |
+| MCP server | `@modelcontextprotocol/server` v2 (`createMcpHandler` instantiated per authenticated request with `legacy: 'stateless'`) |
 | MCP client (agent) | `@modelcontextprotocol/client` v2 (`StreamableHTTPClientTransport` to own `/mcp`) |
 | Schema validation | `zod` v4 |
 
 ## 🧰 MCP Tool Contracts (`/mcp`)
 
-Auth: `Authorization: Bearer <token>` (`401` if missing/invalid/expired). User identity comes solely from the token. Errors return `{ isError: true, content: [{ type: "text", text: JSON.stringify({ error_code, message, alternatives?, conflicts? }) }] }`.
+Auth: `Authorization: Bearer <token>` (`401` if missing/invalid/expired). Each request authenticates independently and binds a fresh handler directly to `auth.userRow` (no shared token map across concurrent requests). `/mcp` is not rate-limited. Errors return `{ isError: true, content: [{ type: "text", text: JSON.stringify({ error_code, message, alternatives?, conflicts? }) }] }`.
 
 | Tool | Input Schema | Output Payload |
 | --- | --- | --- |
@@ -29,7 +31,7 @@ Auth: `Authorization: Bearer <token>` (`401` if missing/invalid/expired). User i
 | `list_orders` | `days_ago?` (0–365), `status?`, `limit` (1–50, default `10`) | `orders[]` (`id`, `date`, `restaurant_name`, `items`, `total`, `status`, `eta`) |
 | `get_usual` | `limit` (1–10, default `3`) | `dishes[]` (open & safe only, sorted by `times_ordered`) |
 
-**Error codes (`shared/types.ts`):** `ALLERGEN_VIOLATION`, `DIET_VIOLATION`, `RESTAURANT_CLOSED`, `WRONG_CITY`, `CART_BLOCKED`, `EMPTY_CART`, `OVER_BUDGET`, `CONFIRMATION_INVALID`, `HIGH_VALUE_UNCONFIRMED`, `CANNOT_CANCEL`, `NOT_FOUND`, `UNAUTHORIZED`, `VALIDATION_ERROR`, `CONFLICT`, `GEMINI_KEY_MISSING`, `MODEL_RATE_LIMIT`, `MODEL_ERROR`.
+**Error codes (`shared/types.ts`):** `ALLERGEN_VIOLATION`, `DIET_VIOLATION`, `RESTAURANT_CLOSED`, `WRONG_CITY`, `CART_BLOCKED`, `EMPTY_CART`, `OVER_BUDGET`, `CONFIRMATION_INVALID`, `HIGH_VALUE_UNCONFIRMED`, `CANNOT_CANCEL`, `NOT_FOUND`, `UNAUTHORIZED`, `VALIDATION_ERROR`, `CONFLICT`, `GEMINI_KEY_MISSING`, `MODEL_RATE_LIMIT`, `MODEL_ERROR`, `RATE_LIMITED`.
 
 ## 🧠 Agent Loop & Memory
 
@@ -38,6 +40,7 @@ Auth: `Authorization: Bearer <token>` (`401` if missing/invalid/expired). User i
 - **Server confirmation:** After `preview_order`, the server sets `pending_confirm_state = 'awaiting-first-yes'`. Only `confirm_action: 'confirm'` or exact `/^(yes|confirm|haan)[.!]?$/i` triggers `place_order` (or advances to `awaiting-second-yes` when `total > ₹2,000`). Any other message cancels the pending preview.
 - **Context per turn:** Profile, current cart (including `blocked_items`), last `20` messages, up to `12` items from `last_search_results`, and `last_order_id`.
 - **Long-term memory:** Stored profile and order history via `list_orders` and `get_usual`.
+- **Multi-turn edits:** Supports `"make it two"` and `"swap the paneer for something less spicy"` against the active cart and `last_search_results`.
 
 ## 📝 Exact System Prompt (`server/agent/genieAgent.ts`)
 
@@ -55,8 +58,8 @@ You are Genie, Twiggy's food ordering assistant.
 
 ## 📡 SSE Streaming Events
 
-- **`POST /api/chat`** (fetch streaming with Bearer header): `tool_call`, `tool_result`, `text`, `text_reset` (clears partial streamed text before retry on cut-off), `cart`, `confirm`, `error`, `done`.
-- **`GET /api/orders/stream`**: emits `status` whenever an order's time-computed status changes (5s poll interval) plus `: heartbeat`.
+- **`POST /api/chat`** (fetch streaming with Bearer header, rate-limited 30/1m per user/IP): `tool_call`, `tool_result`, `text`, `text_reset` (clears partial streamed text before retry on cut-off), `cart`, `confirm`, `error`, `done`.
+- **`GET /api/orders/stream`**: emits `status` whenever an order's time-computed status changes (5s poll interval) plus `: heartbeat`. The web client appends status changes to the active chat thread in memory.
 
 ## 🔁 Failure & Retry Handling
 

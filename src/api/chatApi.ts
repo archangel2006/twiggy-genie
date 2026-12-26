@@ -7,7 +7,7 @@ import type {
   ToolCallLog,
   UserProfile,
 } from '../../shared/types';
-import { apiRequest, getAuthToken } from './httpClient';
+import { apiRequest, getAuthToken, setAuthToken } from './httpClient';
 
 export async function listChats(): Promise<ChatThread[]> {
   const res = await apiRequest<{ chats: ChatThread[] }>('/api/chats');
@@ -85,6 +85,9 @@ export async function* streamChat(params: {
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      setAuthToken(null);
+    }
     let errorCode = 'MODEL_ERROR';
     let message = `Chat request failed (HTTP ${res.status}).`;
     try {

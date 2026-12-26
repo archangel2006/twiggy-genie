@@ -1,5 +1,7 @@
 # Twiggy Genie — Architecture
 
+Live app: [https://genie-by-twiggy.ai.studio](https://genie-by-twiggy.ai.studio) | MCP: `https://genie-by-twiggy.ai.studio/mcp`
+
 Companion docs: [README.md](README.md), [docs/AGENT.md](docs/AGENT.md), [docs/TESTS.md](docs/TESTS.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
 ## 🏗️ System Diagram
@@ -70,8 +72,8 @@ All 10 tables enable PostgreSQL Row Level Security with zero public policies (ba
 | Route | Auth | Purpose |
 | --- | --- | --- |
 | `GET /health` | Public | DB readiness probe (`{"ok":true,"db":"pg"\|"pglite"}`) |
-| `POST /api/eval/token` | Public | Creates isolated user (no email) and returns `{token, expires_at, user}` |
-| `POST /api/auth/signup`, `/login`, `/logout` | Public / Bearer | Account auth and token revocation |
+| `POST /api/eval/token` | Public | Creates isolated user (no email) and returns `{token, expires_at, user}` (not rate-limited) |
+| `POST /api/auth/signup`, `/login`, `/logout` | Public / Bearer | Account auth and token revocation; `/login` rate-limited (20 / 15m per IP+email) |
 | `GET`, `PATCH /api/me` | Bearer | Read/update profile (supports `removeConflicting`) |
 | `GET /api/me/safety-events` | Bearer | Safety audit trail (up to 200 recent events) |
 | `GET /api/restaurants`, `/api/restaurants/:id/menu`, `/api/dishes` | Bearer | City-scoped catalog search and safe menu |
@@ -80,8 +82,8 @@ All 10 tables enable PostgreSQL Row Level Security with zero public policies (ba
 | `GET /api/orders`, `/api/orders/:id`, `/api/orders/stream` | Bearer | Order history, detail, and SSE status stream (5s poll) |
 | `POST /api/orders/:id/cancel` | Bearer | Cancel order in `PLACED` or `ACCEPTED` state |
 | `GET`, `POST /api/chats`; `GET`, `DELETE /api/chats/:id` | Bearer | User-isolated chat threads |
-| `POST /api/chat` | Bearer | Streaming SSE Genie turn (`503 GEMINI_KEY_MISSING` if key unset) |
-| `ALL /mcp` | Bearer | Remote Streamable HTTP MCP server (`401` if missing/invalid) |
+| `POST /api/chat` | Bearer | Streaming SSE Genie turn (`503 GEMINI_KEY_MISSING` if key unset; rate-limited 30 / 1m per user/IP) |
+| `ALL /mcp` | Bearer | Remote Streamable HTTP MCP server (`401` if missing/invalid; per-request auth, no shared token map, not rate-limited) |
 
 Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, `list_orders`, `get_usual`. Tool input schemas and error codes are documented in [docs/AGENT.md](docs/AGENT.md).
 
@@ -98,12 +100,14 @@ Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`,
 | Confirmation & idempotency | 10-min TTL, SHA-256 `cart_hash`, bound to `user_id`, consumed with `UPDATE ... WHERE used_at IS NULL AND expires_at > NOW()` inside `FOR UPDATE` transaction |
 | High-value orders | Total `> ₹2,000` requires `confirm_high_value: true` (`HIGH_VALUE_UNCONFIRMED`); checked before consuming the preview ID |
 | Budget | Explicit `max_total` blocks preview (`OVER_BUDGET`); profile `budget` returns `overBudgetBy` warning |
-| Prompt injections | `restaurants.description` is never inserted by `seed.ts`, never stored in schema, never returned by API or MCP |
+| Prompt injections | 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); `restaurants.description` is never inserted by `seed.ts`, never stored in schema, never returned by API or MCP |
 | Profile changes | New diet/allergen conflicts block preview/place (`CART_BLOCKED`) and log `profile_changed`, `blocked`, or `removed` to `safety_events` |
+| Session & concurrency | Browser stores bearer token in `localStorage` and clears it on logout or `401`; `/mcp` builds a per-request MCP handler closed over `auth.userRow` with no shared token map |
+| Rate limiting | Sliding-window in-memory limiter (`server/middleware/rateLimit.ts`) returns `429 RATE_LIMITED` + `Retry-After` on login and chat only |
 
 ## 🤔 Ask-or-Act Policy
 
-Implemented via `GENIE_SYSTEM_PROMPT` and tool loop in `server/agent/genieAgent.ts`:
+Implemented via `GENIE_SYSTEM_PROMPT` and the tool loop in `server/agent/genieAgent.ts`:
 - **Act** whenever the message includes a dish, cuisine, constraint, or clear reference in cart/search history (at most 8 tool calls/turn).
 - **Ask** exactly one short question ending in `?` when nothing is actionable (e.g., *"something nice"*) or a reference is ambiguous (e.g., *"make it two"* with an empty cart).
 - **Match language** of the user's latest message (English gets English; Hinglish only when prompted in Hinglish).
@@ -119,3 +123,4 @@ Implemented via `GENIE_SYSTEM_PROMPT` and tool loop in `server/agent/genieAgent.
 | `confirmation_id` in DB | Proves preview & prevents double-ordering | External MCP clients still can't prove human consent |
 | Multi-restaurant cart | Flexible ordering in one checkout | Creates one order row per restaurant (`group_id`) |
 | No allergy override | Strict safety guarantee | Cannot order food for someone with a different diet |
+| In-memory rate limiter | Zero extra infrastructure | Resets on restart and is scoped per process |

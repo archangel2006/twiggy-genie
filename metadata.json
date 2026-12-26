@@ -1,6 +1,6 @@
 {
   "name": "Genie by Twiggy",
-  "description": "Classic food delivery across Bengaluru with dietary filtering, allergen safety, and guided chat ordering.",
+  "description": "AI-guided food delivery across 6 Indian cities (Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune) with dietary filtering, allergen safety, and MCP tool ordering.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

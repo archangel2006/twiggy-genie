@@ -13,6 +13,7 @@ import {
   createRequireAuth,
   type AuthenticatedRequest,
 } from '../middleware/auth.ts';
+import { createRateLimiter } from '../middleware/rateLimit.ts';
 import {
   createEvalToken,
   login,
@@ -73,6 +74,18 @@ const updateProfileSchema = z.object({
 export function createAuthRouter(db: DbClient): Router {
   const router = Router();
   const requireAuth = createRequireAuth(db);
+  const loginRateLimit = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    keyFn: (req) => {
+      const email =
+        typeof req.body?.email === 'string'
+          ? req.body.email.trim().toLowerCase()
+          : '';
+      return `login:${req.ip ?? 'unknown'}:${email}`;
+    },
+    message: 'Too many login attempts. Please wait a bit and try again.',
+  });
 
   router.post('/api/eval/token', async (req, res, next) => {
     try {
@@ -116,7 +129,7 @@ export function createAuthRouter(db: DbClient): Router {
     }
   });
 
-  router.post('/api/auth/login', async (req, res, next) => {
+  router.post('/api/auth/login', loginRateLimit, async (req, res, next) => {
     try {
       const parsed = loginSchema.safeParse(req.body ?? {});
       if (!parsed.success) {

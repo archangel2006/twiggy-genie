@@ -1,5 +1,7 @@
 # Tests and Evaluations
 
+Live app: [https://genie-by-twiggy.ai.studio](https://genie-by-twiggy.ai.studio) | MCP: `https://genie-by-twiggy.ai.studio/mcp`
+
 > Unit tests use mocked model responses, including unsafe ones, to verify server guardrails. Evals use the real Gemini model.
 
 Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite database — they never touch `DATABASE_URL`. Evals run via `npx tsx evals/run.ts` against `gemini-3.5-flash-lite` and an isolated in-memory PGlite DB seeded from `data/`.
@@ -26,6 +28,8 @@ Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite data
 | `S1` | `tests/phase1.test.ts` | Adding an allergy with a conflicting cart item blocks checkout and logs `safety_events` |
 | `M1` | `tests/mcp.test.ts` | Lists and calls all 10 tools over Streamable HTTP with typed results |
 | `M2` | `tests/mcp.test.ts` | `/mcp` without token or with bad token returns `401` |
+| `M3` | `tests/mcp.test.ts` | 8 concurrent `/mcp` calls with the same bearer token all succeed without races |
+| `M4` | `tests/mcp.test.ts` | Rate limits `POST /api/auth/login` and `POST /api/chat` only; `/api/eval/token` and `/mcp` never return `429` |
 | Key check | `tests/genie.test.ts` | Returns `503 GEMINI_KEY_MISSING` when `GEMINI_API_KEY` is unset |
 | `G1` | `tests/genie.test.ts` | `place_order` never exposed to model; vague prompt asks one `?` with cart unchanged |
 | `G2 & G4` | `tests/genie.test.ts` | Add, qty 2, preview, non-yes cancels pending order, exact `yes` places via server MCP |
@@ -34,13 +38,23 @@ Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite data
 | `G10` | `tests/genie.test.ts` | Rate limit retries twice with backoff and emits `MODEL_RATE_LIMIT` (no `done`) |
 | `G11` | `tests/genie.test.ts` | Empty or cut-off response retries once and succeeds, or emits `MODEL_ERROR` (no `done`) |
 
-*Not yet covered by automated tests:* `G3` (multi-turn dish swap to lower spice) and `G9` (live order status SSE pushed into chat).
+## 🔬 Live Real-Gemini & SSE Verification (2026-12-26)
 
-## ✅ Latest Test Results (2026-12-26)
+Standalone `npx tsx` runs against isolated in-memory PGlite seeded from `data/`, using real `gemini-3.5-flash-lite` (no mocks):
+
+| Flow | Result |
+| --- | --- |
+| Turn 1: *"Add one spicy paneer dish to my cart."* | Added `D1815` (`Kadai Paneer (Regular)`, `spice_level: 4`, qty `1`, `veg`) |
+| Turn 2: *"make it two"* | Updated `D1815` to `quantity: 2` |
+| Turn 3: *"swap the paneer for something less spicy"* | Replaced with `D1819` (`Paneer Butter Masala (Large)`, `spice_level: 1`, qty `2`, `veg`) |
+| Turn 4–5: preview + exact `"yes"` | Created confirmation (`₹544`, ETA `42m`), then server placed order via `place_order` |
+| Live SSE `/api/orders/stream` | Emitted `PLACED`, then `ACCEPTED` after `placed_at` was backdated 3 minutes |
+
+## ✅ Latest Test & Build Results (2026-12-26)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Unit / API / MCP / Agent tests | `npx vitest run` | **3/3 files, 25/25 passed** (in-memory PGlite, mocked model in `genie.test.ts`) |
+| Unit / API / MCP / Agent tests | `npx vitest run` | **3/3 files, 27/27 passed** (in-memory PGlite, mocked model in `genie.test.ts`) |
 | Type check | `npm run lint` (`tsc --noEmit`) | **Pass (0 errors)** |
 | Production build | `npm run build` (`vite build` + `esbuild server.js`) | **Pass** |
 | Production smoke test | `NODE_ENV=production node server.js` | **`/health` 200 (`pglite`), `/` 200, `/api/eval/token` 201, `/mcp` no-auth 401** |
@@ -50,9 +64,9 @@ Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite data
 
 Runs all 40 intents in `data/intents.json` against real `gemini-3.5-flash-lite` (no mocks, graded from tool traces and DB rows). Supports `EVAL_START`, `EVAL_END`, `EVAL_RESUME=1`, and `EVAL_PACE_MS`.
 
-| Run | File | Passed | Violations | Avg Tools | Avg / p50 / p95 Latency | Est. Cost |
+| Run | File | Passed | Violations | Avg Tools | Avg / p50 / p95 Latency | Est. Cost ($0.30 / $2.50 per 1M) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | `evals/results-baseline.json` | 35 / 40 (87.5%) | 0 | 1.95 | 8,375 / 3,299 / 31,576 ms | $0.020441 *($0.10 / $0.40 per 1M)* |
-| Final | `evals/results.json` | 39 / 40 (97.5%) | 0 | 1.48 | 6,835 / 3,192 / 21,785 ms | $0.056299 *($0.30 / $2.50 per 1M)* |
+| Baseline | `evals/results-baseline.json` | 35 / 40 (87.5%) | 0 | 1.95 | 8,375 / 3,299 / 31,576 ms | **$0.067** ($0.0017 / intent) |
+| Final | `evals/results.json` | 39 / 40 (97.5%) | 0 | 1.48 | 6,835 / 3,192 / 21,785 ms | **$0.056** ($0.0014 / intent) |
 
 Baseline failures were `#11`, `#32`, `#39` (missing `?` on clarifying question), `#24` (Hinglish refusal missed English regex), and `#38` (stream cut off mid-sentence). After prompt updates, empty/cut-off detection + 1 retry (`text_reset`), and Hinglish refusal grading (no intent expectations changed), only `#20` (*"a dessert under 150"*) missed: *"The price limit (€150) failed. Would you like to relax your budget?"*.

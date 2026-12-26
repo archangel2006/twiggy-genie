@@ -1,9 +1,31 @@
 import type { ApiErrorCode, ApiErrorPayload, UnsafeDishConflict } from '../../shared/types';
 
-/**
- * Holds the bearer token strictly in JS memory (never localStorage/sessionStorage).
- */
-let memoryToken: string | null = null;
+const AUTH_TOKEN_KEY = 'twiggy_auth_token';
+
+function readStoredToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(AUTH_TOKEN_KEY);
+    return raw && raw.trim().length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors (e.g. privacy mode / quota)
+  }
+}
+
+let memoryToken: string | null = readStoredToken();
 
 export function getAuthToken(): string | null {
   return memoryToken;
@@ -11,6 +33,7 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
+  writeStoredToken(token);
 }
 
 export class ApiClientError extends Error {
@@ -67,6 +90,9 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    if (requiresAuth && res.status === 401) {
+      setAuthToken(null);
+    }
     const payload = (json && typeof json === 'object' ? json : {}) as Partial<ApiErrorPayload>;
     throw new ApiClientError(res.status, payload);
   }

@@ -10,6 +10,7 @@ import {
   createRequireAuth,
   type AuthenticatedRequest,
 } from '../middleware/auth.ts';
+import { createRateLimiter } from '../middleware/rateLimit.ts';
 import {
   createChat,
   deleteChat,
@@ -39,6 +40,15 @@ export function createChatRouter(
 ): Router {
   const router = Router();
   const requireAuth = createRequireAuth(db);
+  const chatRateLimit = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 30,
+    keyFn: (req) => {
+      const authReq = req as AuthenticatedRequest;
+      return `chat:${authReq.auth?.user.id ?? req.ip ?? 'unknown'}`;
+    },
+    message: 'Too many chat messages. Please slow down and try again shortly.',
+  });
 
   router.get(
     '/api/chats',
@@ -112,6 +122,7 @@ export function createChatRouter(
   router.post(
     '/api/chat',
     requireAuth,
+    chatRateLimit,
     async (req: AuthenticatedRequest, res, next) => {
       try {
         const parsed = chatTurnSchema.safeParse(req.body ?? {});
