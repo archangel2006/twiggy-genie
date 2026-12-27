@@ -717,13 +717,22 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
     );
     expect(switchTrace).toBeTruthy();
     const tc = switchTrace!.data.toolCall as { call: string; result: string };
-    expect(tc.call).toContain('gemini-3.8-flash');
-    expect(tc.call).toContain('quota exhausted');
-    expect(tc.result).toContain('gemini-3.5-flash-lite');
+    expect(tc.call).toBe('Taking longer, switching model');
+    expect(tc.result).toBe('Switching to backup model');
     const done1 = events1.find((e) => e.type === 'done');
     expect(done1?.data.model).toBe('gemini-3.5-flash-lite');
 
-    // Second turn skips cooled-down gemini-3.8-flash and still shows fallback trace
+    // Model-switch notice must NOT be persisted into chat history
+    const savedMsgRes = await db.query<{ meta: { toolCalls?: Array<{ name?: string }> } }>(
+      `SELECT meta FROM chat_messages WHERE chat_id = $1 AND role = 'assistant'`,
+      [chat.id],
+    );
+    const savedToolNames = savedMsgRes.rows.flatMap((r) =>
+      (r.meta?.toolCalls ?? []).map((t) => t.name),
+    );
+    expect(savedToolNames).not.toContain('model_switch');
+
+    // Second turn skips cooled-down gemini-3.8-flash and still shows transient switch notice
     calledModels.length = 0;
     const events2: Array<{ type: string; data: Record<string, unknown> }> = [];
     await runGenieTurn({
@@ -744,7 +753,7 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
     clearModelCooldowns();
   });
 
-  it('G16: card matching caps at 3 unique dishes, tool trace carries args/rawResult, safety events dedupe, transcribe validates', async () => {
+  it('G16: card matching caps at 3 unique dishes, tool trace is plain labelled text, safety events dedupe, transcribe validates and rate-limits', async () => {
     // 1. selectMatchingDishIds returns at most 3 distinct dishes mentioned in reply
     const sampleDishes = [
       { id: 'D1', name: 'Paneer Tikka', restaurant_id: 'R1', restaurant_name: 'A', price: 220, spice_level: 3 },
@@ -762,7 +771,7 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
     ).toEqual(['D5', 'D1', 'D3']);
     expect(selectMatchingDishIds('Which cuisine would you like?', sampleDishes)).toEqual([]);
 
-    // 2. tool_result carries full args and rawResult for expandable trace panel
+    // 2. tool_result carries plain summary + structured detail (and keeps args/rawResult on backend)
     const user = await createEvalUser({
       diet: 'veg',
       allergens: ['peanut'],
@@ -792,19 +801,19 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
               {
                 type: 'function_call',
                 id: 'tc-view-1',
-                name: 'view_cart',
-                arguments: {},
+                name: 'search_restaurants',
+                arguments: { cuisine: 'Desserts', veg_only: true, max_price: 200 },
               },
             ],
           };
         }
         return {
           status: 'completed',
-          output_text: 'Your cart is empty.',
+          output_text: 'Found dessert options.',
           steps: [
             {
               type: 'model_output',
-              content: [{ type: 'text', text: 'Your cart is empty.' }],
+              content: [{ type: 'text', text: 'Found dessert options.' }],
             },
           ],
         };
@@ -817,19 +826,37 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
       userToken: user.token,
       mcpBaseUrl: baseUrl,
       chatId: chat.id,
-      message: 'check my cart',
+      message: 'veg desserts under 200',
       modelClientOverride: toolTraceClient,
       emit: (ev) => traceEvents.push(ev),
     });
     const tr = traceEvents.find((e) => e.type === 'tool_result');
     const tcLog = tr?.data.toolCall as {
       name?: string;
+      call: string;
+      result: string;
       args?: Record<string, unknown>;
       rawResult?: Record<string, unknown>;
+      detail?: {
+        filters?: Array<{ label: string; value: string }>;
+        results?: Array<{ label: string; value: string }>;
+      };
     };
-    expect(tcLog?.name).toBe('view_cart');
-    expect(tcLog?.args).toEqual({});
-    expect(tcLog?.rawResult).toHaveProperty('item_count', 0);
+    expect(tcLog?.name).toBe('search_restaurants');
+    expect(tcLog?.call).toBe('Searched desserts, veg, under ₹200');
+    expect(tcLog?.call).not.toMatch(/[(){}_"]/);
+    expect(tcLog?.result).toMatch(/^\d+ restaurants?$/);
+    expect(tcLog?.detail?.filters).toEqual([
+      { label: 'Cuisine', value: 'Desserts' },
+      { label: 'Diet', value: 'Veg only' },
+      { label: 'Max price', value: '₹200' },
+    ]);
+    expect(tcLog?.args).toEqual({
+      cuisine: 'Desserts',
+      veg_only: true,
+      max_price: 200,
+    });
+    expect(tcLog?.rawResult).toHaveProperty('restaurants');
 
     // 3. Duplicate safety events within 60s collapse to 1 row
     await logSafetyEvent(db, {
@@ -851,7 +878,7 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
       events.filter((e) => e.reason === 'Contains allergen: peanut'),
     ).toHaveLength(1);
 
-    // 4. POST /api/transcribe enforces auth and rejects unsupported MIME types
+    // 4. POST /api/transcribe enforces auth, rejects unsupported MIME types, and rate-limits at 20/min
     const unauth = await fetch(`${baseUrl}/api/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -859,15 +886,23 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
     });
     expect(unauth.status).toBe(401);
 
-    const badMime = await fetch(`${baseUrl}/api/transcribe`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${user.token}`,
-      },
-      body: JSON.stringify({ audio: 'a'.repeat(32), mimeType: 'text/plain' }),
-    });
-    expect(badMime.status).toBe(400);
+    let saw429 = false;
+    for (let i = 0; i < 21; i++) {
+      const resp = await fetch(`${baseUrl}/api/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${user.token}`,
+        },
+        body: JSON.stringify({ audio: 'a'.repeat(32), mimeType: 'text/plain' }),
+      });
+      if (i === 0) expect(resp.status).toBe(400);
+      if (resp.status === 429) {
+        saw429 = true;
+        break;
+      }
+    }
+    expect(saw429).toBe(true);
   });
 });
 

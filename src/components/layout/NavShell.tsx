@@ -56,8 +56,15 @@ export function NavShell({
         setBellOpen(false);
       }
     };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setBellOpen(false);
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [bellOpen]);
 
   return (

@@ -7,6 +7,8 @@ import type {
   ApiErrorCode,
   ChatConfirmPayload,
   ChatOrderConfirmState,
+  ToolCallDetail,
+  ToolCallDetailItem,
   ToolCallLog,
 } from '../../shared/types.ts';
 import { config } from '../config.ts';
@@ -749,16 +751,160 @@ function sanitizeSchema(node: unknown): Record<string, unknown> {
   return out;
 }
 
+function pluralize(count: number, singular: string, plural?: string): string {
+  return `${count} ${count === 1 ? singular : (plural ?? `${singular}s`)}`;
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0
+    ? value.trim()
+    : null;
+}
+
+function asFiniteNumber(value: unknown): number | null {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function formatPlainStatus(raw: unknown): string {
+  const s = asNonEmptyString(raw);
+  if (!s) return 'Unknown';
+  const map: Record<string, string> = {
+    PLACED: 'Placed',
+    ACCEPTED: 'Accepted',
+    PREPARING: 'Preparing',
+    OUT_FOR_DELIVERY: 'Out for delivery',
+    DELIVERED: 'Delivered',
+    CANCELLED: 'Cancelled',
+  };
+  return (
+    map[s.toUpperCase()] ??
+    s
+      .toLowerCase()
+      .replace(/_/g, ' ')
+      .replace(/^\w/, (c) => c.toUpperCase())
+  );
+}
+
+function formatPlainErrorReason(payload: Record<string, unknown>): string {
+  const msg = asNonEmptyString(payload.message);
+  if (msg) {
+    // Strip trailing/embedded internal codes like (D123) or [ALLERGEN_BLOCK]
+    const cleaned = msg
+      .replace(/\b[A-Z][A-Z0-9_]{3,}\b(?:\s*[:·-]\s*)?/g, '')
+      .replace(/\s*\([RDO]\d+[A-Za-z0-9_-]*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (cleaned.length > 0) return cleaned;
+  }
+  const code = asNonEmptyString(payload.error_code)?.toUpperCase() ?? '';
+  if (code.includes('ALLERGEN')) return 'Matches your allergen restriction';
+  if (code.includes('DIET')) return 'Does not match your diet preference';
+  if (code.includes('CANCEL')) return 'Order can no longer be cancelled';
+  if (code.includes('CONFIRM')) return 'Order confirmation expired or changed';
+  if (code.includes('CLOSED')) return 'Restaurant is currently closed';
+  if (code.includes('NOT_FOUND')) return 'Item could not be found';
+  return 'Could not complete that step';
+}
+
+function collectSearchFilterParts(args: Record<string, unknown>): {
+  summaryParts: string[];
+  filters: ToolCallDetailItem[];
+} {
+  const summaryParts: string[] = [];
+  const filters: ToolCallDetailItem[] = [];
+
+  const cuisine = asNonEmptyString(args.cuisine);
+  if (cuisine) {
+    summaryParts.push(cuisine.toLowerCase());
+    filters.push({ label: 'Cuisine', value: cuisine });
+  }
+  const query = asNonEmptyString(args.query);
+  if (query) {
+    summaryParts.push(`"${query}"`);
+    filters.push({ label: 'Search', value: query });
+  }
+  if (args.veg_only === true) {
+    summaryParts.push('veg');
+    filters.push({ label: 'Diet', value: 'Veg only' });
+  }
+  const maxPrice = asFiniteNumber(args.max_price);
+  if (maxPrice !== null && maxPrice > 0) {
+    summaryParts.push(`under ₹${maxPrice}`);
+    filters.push({ label: 'Max price', value: `₹${maxPrice}` });
+  }
+  const minRating = asFiniteNumber(args.min_rating);
+  if (minRating !== null && minRating > 0) {
+    summaryParts.push(`${minRating}+ stars`);
+    filters.push({ label: 'Rating', value: `${minRating}+ stars` });
+  }
+  const maxEta = asFiniteNumber(args.max_eta ?? args.max_delivery_time);
+  if (maxEta !== null && maxEta > 0) {
+    summaryParts.push(`under ${maxEta} min`);
+    filters.push({ label: 'Delivery time', value: `Under ${maxEta} min` });
+  }
+  if (args.open_only === true) {
+    summaryParts.push('open now');
+    filters.push({ label: 'Availability', value: 'Open now' });
+  }
+  const sort = asNonEmptyString(args.sort_by ?? args.sort);
+  if (sort) {
+    const sortLabel = sort.toLowerCase().replace(/_/g, ' ');
+    filters.push({
+      label: 'Sorted by',
+      value: sortLabel.replace(/^\w/, (c) => c.toUpperCase()),
+    });
+  }
+
+  return { summaryParts, filters };
+}
+
 function formatToolCallSummary(
   name: string,
   args: Record<string, unknown>,
+  payload?: Record<string, unknown>,
 ): string {
-  const entries = Object.entries(args).filter(([, v]) => v !== undefined);
-  if (entries.length === 0) return `${name}()`;
-  const formatted = entries
-    .map(([k, v]) => `${k}: ${typeof v === 'string' ? `"${v}"` : JSON.stringify(v)}`)
-    .join(', ');
-  return `${name}(${formatted})`;
+  switch (name) {
+    case 'search_restaurants': {
+      const { summaryParts } = collectSearchFilterParts(args);
+      return summaryParts.length > 0
+        ? `Searched ${summaryParts.join(', ')}`
+        : 'Searched nearby restaurants';
+    }
+    case 'get_menu': {
+      const rName =
+        asNonEmptyString(payload?.restaurant_name) ??
+        asNonEmptyString((payload?.restaurant as Record<string, unknown> | undefined)?.name) ??
+        asNonEmptyString(args.restaurant_name);
+      return rName ? `Checked menu for ${rName}` : 'Checked restaurant menu';
+    }
+    case 'add_to_cart': {
+      const qty = asFiniteNumber(args.quantity);
+      const dishName = asNonEmptyString(args.dish_name);
+      if (dishName) {
+        return qty && qty > 1
+          ? `Added ${qty} × ${dishName} to cart`
+          : `Added ${dishName} to cart`;
+      }
+      return 'Updated cart';
+    }
+    case 'view_cart':
+      return 'Checked cart';
+    case 'preview_order':
+      return 'Prepared order preview';
+    case 'place_order':
+      return 'Placed order';
+    case 'track_order':
+      return 'Checked order status';
+    case 'cancel_order':
+      return 'Cancelled order';
+    case 'list_orders':
+      return 'Checked order history';
+    case 'get_usual':
+      return 'Checked usual dishes';
+    default:
+      return 'Checked details';
+  }
 }
 
 function formatToolResultSummary(
@@ -767,43 +913,225 @@ function formatToolResultSummary(
   isError: boolean,
 ): string {
   if (isError) {
-    const code = typeof payload.error_code === 'string' ? payload.error_code : 'ERROR';
-    const msg = typeof payload.message === 'string' ? payload.message : 'Failed';
-    return `${code} · ${msg}`;
+    return formatPlainErrorReason(payload);
   }
   if (name === 'search_restaurants' && Array.isArray(payload.restaurants)) {
-    return `${payload.restaurants.length} restaurants found`;
+    return pluralize(payload.restaurants.length, 'restaurant');
   }
   if (name === 'get_menu' && Array.isArray(payload.dishes)) {
-    const hidden = Number(payload.hidden_count ?? 0);
-    return `${payload.dishes.length} safe dishes${hidden > 0 ? ` · ${hidden} hidden` : ''}`;
+    const hidden = asFiniteNumber(payload.hidden_count) ?? 0;
+    const base = pluralize(payload.dishes.length, 'safe dish', 'safe dishes');
+    return hidden > 0 ? `${base} (${hidden} hidden)` : base;
   }
-  if (name === 'add_to_cart') {
+  if (name === 'add_to_cart' || name === 'view_cart') {
     const cart = (payload.cart ?? payload) as Record<string, unknown>;
-    return `Cart: ${cart.item_count ?? 0} items · ₹${cart.total ?? 0}`;
-  }
-  if (name === 'view_cart') {
-    return `Cart: ${payload.item_count ?? 0} items · ₹${payload.total ?? 0}`;
+    const count = asFiniteNumber(cart.item_count) ?? 0;
+    const total = asFiniteNumber(cart.total) ?? 0;
+    if (count === 0) return 'empty';
+    return `${pluralize(count, 'item')}, ₹${total}`;
   }
   if (name === 'preview_order') {
-    return `Preview ₹${payload.total ?? 0} · ETA ${payload.eta ?? 0} min`;
+    const total = asFiniteNumber(payload.total) ?? 0;
+    const eta = asFiniteNumber(payload.eta) ?? 0;
+    return eta > 0 ? `₹${total}, about ${eta} min` : `₹${total}`;
   }
   if (name === 'place_order' && Array.isArray(payload.orders)) {
-    return `Placed ${payload.orders.length} order(s)`;
+    const count = payload.orders.length;
+    const names = payload.orders
+      .map((o) => asNonEmptyString((o as Record<string, unknown>)?.restaurant_name))
+      .filter((v): v is string => Boolean(v));
+    const totalSum = payload.orders.reduce<number>(
+      (acc, o) => acc + (asFiniteNumber((o as Record<string, unknown>)?.total) ?? 0),
+      0,
+    );
+    const parts = [pluralize(count, 'order')];
+    if (names.length > 0) parts.push(names.slice(0, 2).join(', '));
+    if (totalSum > 0) parts.push(`₹${totalSum}`);
+    return parts.join(', ');
   }
   if (name === 'track_order') {
-    return `${payload.status ?? 'UNKNOWN'} · ETA ${payload.eta ?? 0} min`;
+    const status = formatPlainStatus(payload.status);
+    const eta = asFiniteNumber(payload.eta) ?? 0;
+    return eta > 0 ? `${status}, about ${eta} min` : status;
   }
   if (name === 'cancel_order') {
-    return `Status: ${payload.status ?? 'CANCELLED'}`;
+    return formatPlainStatus(payload.status ?? 'CANCELLED');
   }
   if (name === 'list_orders' && Array.isArray(payload.orders)) {
-    return `${payload.orders.length} order(s)`;
+    return pluralize(payload.orders.length, 'order');
   }
   if (name === 'get_usual' && Array.isArray(payload.dishes)) {
-    return `${payload.dishes.length} usual dish(es)`;
+    return pluralize(payload.dishes.length, 'dish', 'dishes');
   }
   return 'Done';
+}
+
+function buildToolTraceDetail(
+  name: string,
+  args: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  isError: boolean,
+): ToolCallDetail {
+  const filters: ToolCallDetailItem[] = [];
+  const results: ToolCallDetailItem[] = [];
+
+  if (name === 'search_restaurants') {
+    const parsed = collectSearchFilterParts(args);
+    filters.push(...parsed.filters);
+    if (Array.isArray(payload.restaurants)) {
+      for (const item of payload.restaurants.slice(0, 8)) {
+        const r = item as Record<string, unknown>;
+        const rName = asNonEmptyString(r.name) ?? asNonEmptyString(r.restaurant_name);
+        if (!rName) continue;
+        const meta: string[] = [];
+        const cuisine = asNonEmptyString(r.cuisine);
+        const rating = asFiniteNumber(r.rating);
+        const eta = asFiniteNumber(r.eta_minutes ?? r.eta);
+        if (cuisine) meta.push(cuisine);
+        if (rating !== null && rating > 0) meta.push(`${rating.toFixed(1)}★`);
+        if (eta !== null && eta > 0) meta.push(`${eta} min`);
+        results.push({
+          label: rName,
+          value: meta.length > 0 ? meta.join(' · ') : 'Open',
+        });
+      }
+      if (payload.restaurants.length > 8) {
+        results.push({
+          label: 'More',
+          value: `${payload.restaurants.length - 8} additional`,
+        });
+      }
+    }
+  } else if (name === 'get_menu') {
+    const rName =
+      asNonEmptyString(payload.restaurant_name) ??
+      asNonEmptyString((payload.restaurant as Record<string, unknown> | undefined)?.name);
+    if (rName) filters.push({ label: 'Restaurant', value: rName });
+    const hidden = asFiniteNumber(payload.hidden_count) ?? 0;
+    if (hidden > 0) {
+      filters.push({
+        label: 'Filtered out',
+        value: pluralize(hidden, 'dish', 'dishes'),
+      });
+    }
+    if (Array.isArray(payload.dishes)) {
+      for (const item of payload.dishes.slice(0, 8)) {
+        const d = item as Record<string, unknown>;
+        const dName = asNonEmptyString(d.name);
+        if (!dName) continue;
+        const meta: string[] = [];
+        const price = asFiniteNumber(d.price);
+        if (price !== null) meta.push(`₹${price}`);
+        const spice = asFiniteNumber(d.spice_level);
+        if (spice !== null && spice > 0) meta.push(`Spice ${spice}/5`);
+        results.push({
+          label: dName,
+          value: meta.length > 0 ? meta.join(' · ') : 'Available',
+        });
+      }
+      if (payload.dishes.length > 8) {
+        results.push({
+          label: 'More',
+          value: `${payload.dishes.length - 8} more safe dishes`,
+        });
+      }
+    }
+  } else if (name === 'add_to_cart' || name === 'view_cart') {
+    const qty = asFiniteNumber(args.quantity);
+    if (name === 'add_to_cart' && qty !== null && qty > 0) {
+      filters.push({ label: 'Requested quantity', value: String(qty) });
+    }
+    const cart = (payload.cart ?? payload) as Record<string, unknown>;
+    const items = Array.isArray(cart.items) ? cart.items : [];
+    for (const item of items.slice(0, 8)) {
+      const ci = item as Record<string, unknown>;
+      const iName = asNonEmptyString(ci.name) ?? asNonEmptyString(ci.dish_name);
+      if (!iName) continue;
+      const iQty = asFiniteNumber(ci.quantity) ?? 1;
+      const lineTotal = asFiniteNumber(ci.line_total ?? ci.price);
+      results.push({
+        label: `${iQty} × ${iName}`,
+        value: lineTotal !== null ? `₹${lineTotal}` : 'In cart',
+      });
+    }
+    const total = asFiniteNumber(cart.total);
+    if (!isError && total !== null && items.length > 0) {
+      results.push({ label: 'Cart total', value: `₹${total}` });
+    }
+  } else if (name === 'preview_order') {
+    const total = asFiniteNumber(payload.total);
+    const eta = asFiniteNumber(payload.eta);
+    const count = asFiniteNumber(payload.item_count);
+    if (count !== null) results.push({ label: 'Items', value: String(count) });
+    if (total !== null) results.push({ label: 'Total', value: `₹${total}` });
+    if (eta !== null && eta > 0) {
+      results.push({ label: 'Estimated arrival', value: `${eta} min` });
+    }
+    if (payload.requires_high_value_confirmation === true) {
+      results.push({ label: 'Check', value: 'Extra confirmation required' });
+    }
+  } else if (name === 'place_order' && Array.isArray(payload.orders)) {
+    for (const item of payload.orders.slice(0, 5)) {
+      const o = item as Record<string, unknown>;
+      const rName = asNonEmptyString(o.restaurant_name) ?? 'Restaurant';
+      const total = asFiniteNumber(o.total);
+      const eta = asFiniteNumber(o.eta_minutes ?? o.eta);
+      const meta: string[] = [];
+      if (total !== null) meta.push(`₹${total}`);
+      if (eta !== null && eta > 0) meta.push(`${eta} min`);
+      results.push({
+        label: rName,
+        value: meta.length > 0 ? meta.join(' · ') : 'Placed',
+      });
+    }
+  } else if (name === 'track_order') {
+    const rName = asNonEmptyString(payload.restaurant_name);
+    if (rName) results.push({ label: 'Restaurant', value: rName });
+    results.push({ label: 'Status', value: formatPlainStatus(payload.status) });
+    const eta = asFiniteNumber(payload.eta);
+    if (eta !== null && eta > 0) {
+      results.push({ label: 'Estimated arrival', value: `${eta} min` });
+    }
+  } else if (name === 'cancel_order') {
+    const rName = asNonEmptyString(payload.restaurant_name);
+    if (rName) results.push({ label: 'Restaurant', value: rName });
+    results.push({
+      label: 'Status',
+      value: formatPlainStatus(payload.status ?? 'CANCELLED'),
+    });
+  } else if (name === 'list_orders' && Array.isArray(payload.orders)) {
+    for (const item of payload.orders.slice(0, 6)) {
+      const o = item as Record<string, unknown>;
+      const rName = asNonEmptyString(o.restaurant_name) ?? 'Order';
+      const status = formatPlainStatus(o.status);
+      const total = asFiniteNumber(o.total);
+      results.push({
+        label: rName,
+        value: total !== null ? `${status} · ₹${total}` : status,
+      });
+    }
+  } else if (name === 'get_usual' && Array.isArray(payload.dishes)) {
+    for (const item of payload.dishes.slice(0, 6)) {
+      const d = item as Record<string, unknown>;
+      const dName = asNonEmptyString(d.name);
+      if (!dName) continue;
+      const price = asFiniteNumber(d.price);
+      const rName = asNonEmptyString(d.restaurant_name);
+      const meta: string[] = [];
+      if (rName) meta.push(rName);
+      if (price !== null) meta.push(`₹${price}`);
+      results.push({
+        label: dName,
+        value: meta.length > 0 ? meta.join(' · ') : 'Usual pick',
+      });
+    }
+  }
+
+  return {
+    ...(filters.length > 0 ? { filters } : {}),
+    ...(results.length > 0 ? { results } : {}),
+    ...(isError ? { note: formatPlainErrorReason(payload) } : {}),
+  };
 }
 
 function parseMcpToolPayload(
@@ -1188,8 +1516,9 @@ export async function runGenieTurn(params: {
       payload: Record<string, unknown>,
       isError: boolean,
     ) => {
-      const callText = formatToolCallSummary(name, args);
+      const callText = formatToolCallSummary(name, args, payload);
       const resultText = formatToolResultSummary(name, payload, isError);
+      const detail = buildToolTraceDetail(name, args, payload, isError);
       const toolCall: ToolCallLog = {
         id,
         call: callText,
@@ -1199,6 +1528,7 @@ export async function runGenieTurn(params: {
         args,
         rawResult: boundToolPayload(payload),
         isError,
+        detail,
       };
       toolLogs.push(toolCall);
       emit({ type: 'tool_result', data: { id, name, payload, isError, toolCall } });
@@ -1540,7 +1870,7 @@ export async function runGenieTurn(params: {
       fromModel: string,
       toModel: string,
       reason: string,
-      note: string,
+      _note: string,
     ) => {
       const key = `${fromModel}->${toModel}`;
       if (modelSwitchTraceKeys.has(key)) return;
@@ -1549,15 +1879,13 @@ export async function runGenieTurn(params: {
       const switchPayload = { from: fromModel, to: toModel, reason };
       const toolCall: ToolCallLog = {
         id,
-        call: `model: ${fromModel} ${reason}`,
-        result: `${note} ${toModel} (may take a moment)`,
+        call: 'Taking longer, switching model',
+        result: 'Switching to backup model',
         status: 'done',
         name: 'model_switch',
-        args: { from: fromModel, to: toModel },
-        rawResult: switchPayload,
         isError: false,
       };
-      toolLogs.push(toolCall);
+      // Transient live event only — intentionally NOT pushed into persisted toolLogs
       emit({
         type: 'tool_result',
         data: {

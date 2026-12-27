@@ -57,7 +57,7 @@ export function OrdersView({
               No active orders right now.
             </p>
             <p className="mt-1 text-xs text-[#66605a]">
-              Place an order from Home or Chat to follow its automatic progress.
+              Place an order from Menu or Chat to follow its automatic progress.
             </p>
             <button
               type="button"
@@ -74,9 +74,7 @@ export function OrdersView({
                 order.status as (typeof ORDER_STEPS)[number],
               );
               const canCancel =
-                order.status === 'Placed' ||
-                order.status === 'Accepted' ||
-                order.status === 'Preparing';
+                order.status === 'Placed' || order.status === 'Accepted';
 
               return (
                 <article
@@ -190,6 +188,11 @@ export function OrdersView({
           </span>
         </div>
 
+        {pastOrders.length === 0 ? (
+          <div className="bg-white rounded-2xl p-6 text-center soft-card-shadow">
+            <p className="text-sm text-[#66605a]">No past orders yet.</p>
+          </div>
+        ) : (
         <div className="bg-white rounded-3xl overflow-hidden soft-card-shadow divide-y divide-[#f2eee9]">
           {pastOrders.map((order) => (
             <article
@@ -242,6 +245,7 @@ export function OrdersView({
             </article>
           ))}
         </div>
+        )}
       </section>
     </div>
   );

@@ -173,17 +173,6 @@ export function HomeView({
               <span className="tabular-nums text-xs">({activeFilterCount})</span>
             )}
           </button>
-
-          <button
-            type="button"
-            onClick={onOpenChat}
-            aria-label="Ask Genie in chat"
-            title="Ask Genie"
-            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#fdf1ef] hover:bg-[#fae2de] text-[#e2372a] flex items-center justify-center gap-1.5 text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
-          >
-            <MessageSquare className="h-4 w-4" />
-            <span className="hidden sm:inline">Chat</span>
-          </button>
         </div>
 
         <p className="mt-3 text-xs text-[#66605a]">
@@ -323,6 +312,16 @@ export function HomeView({
           onClose={() => setFiltersOpen(false)}
         />
       )}
+
+      <button
+        type="button"
+        onClick={onOpenChat}
+        aria-label="Ask Genie in chat"
+        className="fixed right-4 bottom-[78px] md:right-8 md:bottom-8 z-20 min-h-[52px] px-4 sm:px-5 rounded-full bg-[#e2372a] hover:bg-[#c92d21] text-white shadow-lg flex items-center gap-2 text-sm font-semibold transition-colors"
+      >
+        <MessageSquare className="h-5 w-5 shrink-0" />
+        <span>Chat</span>
+      </button>
     </div>
   );
 }

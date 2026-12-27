@@ -38,8 +38,8 @@ Tests run via `npm test` (Vitest) against a fresh isolated in-memory PGlite data
 | `G10` | `tests/genie.test.ts` | Rate limit retries twice with backoff and emits `MODEL_RATE_LIMIT` (no `done`) |
 | `G11` | `tests/genie.test.ts` | Empty or cut-off response retries once and succeeds, or emits `MODEL_ERROR` (no `done`) |
 | `G14` | `tests/genie.test.ts` | Daily quota `429` fast-fails without retry loop and logs failed model timing |
-| `G15` | `tests/genie.test.ts` | Free-tier model fallback switches on quota error, emits trace row, and cools down exhausted model |
-| `G16` | `tests/genie.test.ts` | Card matching/dedupe max 3, expandable trace payloads, safety event dedupe, and `/api/transcribe` auth/MIME validation |
+| `G15` | `tests/genie.test.ts` | Free-tier model fallback switches on quota error, emits transient `"Taking longer, switching model"` notice (not persisted in `chat_messages`), and cools down exhausted model |
+| `G16` | `tests/genie.test.ts` | Card matching/dedupe max 3, plain-English labelled tool trace (`call`/`result`/`detail`, no JSON/IDs), safety event dedupe, and `/api/transcribe` auth/MIME/20-per-min rate limit |
 
 ## 🔬 Live Real-Gemini & SSE Verification (2026-12-26)
 

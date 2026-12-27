@@ -186,6 +186,12 @@ export function AuthOnboarding({
         onboardingComplete: true,
       });
       onAuthComplete(updated);
+    } catch (err) {
+      setOnboardingError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save your preferences. Please try again.',
+      );
     } finally {
       setSubmitting(false);
     }

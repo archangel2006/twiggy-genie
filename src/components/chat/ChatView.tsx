@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Clock,
   Flame,
+  Loader2,
   Mic,
   Minus,
   PanelLeft,
@@ -15,7 +16,6 @@ import {
   Square,
   SquarePen,
   Star,
-  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,6 +26,9 @@ import type {
   ChatOrderConfirmState,
   ChatThread,
   Dish,
+  ToolCallDetail,
+  ToolCallDetailItem,
+  ToolCallLog,
   UserProfile,
 } from '../../../shared/types';
 import {
@@ -34,58 +37,201 @@ import {
   formatVegTag,
   getDishesByIds,
   streamChat,
+  transcribeAudio,
 } from '../../api';
 import { CartPanelContent } from '../cart/CartPanelContent';
 import { DishImage } from '../layout/DishImage';
 
-type VoiceLang = 'en-IN' | 'hi-IN';
+const MAX_RECORD_SECONDS = 30;
+const RECORD_MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg;codecs=opus',
+  'audio/ogg',
+];
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
+function isModelSwitchTrace(tc: ToolCallLog): boolean {
+  return (
+    tc.name === 'model_switch' ||
+    tc.call.startsWith('model:') ||
+    tc.call === 'Taking longer, switching model'
+  );
 }
 
-interface SpeechRecognitionResultLike {
-  readonly isFinal: boolean;
-  readonly length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
+function formatPlainValue(val: unknown): string {
+  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
+  if (typeof val === 'number') return String(val);
+  if (typeof val === 'string') return val.trim();
+  return '';
 }
 
-interface SpeechRecognitionResultListLike {
-  readonly length: number;
-  [index: number]: SpeechRecognitionResultLike;
-}
+function getLegacyPlainDetail(tc: ToolCallLog): ToolCallDetail {
+  if (tc.detail && (tc.detail.filters?.length || tc.detail.results?.length || tc.detail.note)) {
+    return tc.detail;
+  }
 
-interface SpeechRecognitionEventLike {
-  readonly results: SpeechRecognitionResultListLike;
-}
+  const filters: ToolCallDetailItem[] = [];
+  const results: ToolCallDetailItem[] = [];
+  const args = tc.args ?? {};
+  const raw =
+    tc.rawResult && typeof tc.rawResult === 'object'
+      ? (tc.rawResult as Record<string, unknown>)
+      : {};
 
-interface SpeechRecognitionErrorEventLike {
-  readonly error: string;
-}
+  if (typeof args.cuisine === 'string' && args.cuisine.trim()) {
+    filters.push({ label: 'Cuisine', value: args.cuisine.trim() });
+  }
+  if (typeof args.query === 'string' && args.query.trim()) {
+    filters.push({ label: 'Search', value: args.query.trim() });
+  }
+  if (args.veg_only === true) {
+    filters.push({ label: 'Diet', value: 'Veg only' });
+  }
+  if (typeof args.max_price === 'number' && args.max_price > 0) {
+    filters.push({ label: 'Max price', value: `₹${args.max_price}` });
+  }
+  if (typeof args.min_rating === 'number' && args.min_rating > 0) {
+    filters.push({ label: 'Rating', value: `${args.min_rating}+ stars` });
+  }
+  if (typeof args.max_eta === 'number' && args.max_eta > 0) {
+    filters.push({ label: 'Delivery time', value: `Under ${args.max_eta} min` });
+  }
+  if (args.open_only === true) {
+    filters.push({ label: 'Availability', value: 'Open now' });
+  }
+  if (typeof args.quantity === 'number' && args.quantity > 0) {
+    filters.push({ label: 'Quantity', value: String(args.quantity) });
+  }
 
-interface SpeechRecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
+  if (Array.isArray(raw.restaurants)) {
+    for (const r of raw.restaurants.slice(0, 8)) {
+      const rec = r as Record<string, unknown>;
+      const name = formatPlainValue(rec.name ?? rec.restaurant_name);
+      if (!name) continue;
+      const meta: string[] = [];
+      const cuisine = formatPlainValue(rec.cuisine);
+      if (cuisine) meta.push(cuisine);
+      if (typeof rec.eta_minutes === 'number') meta.push(`${rec.eta_minutes} min`);
+      results.push({ label: name, value: meta.join(' · ') || 'Open' });
+    }
+  } else if (Array.isArray(raw.dishes)) {
+    for (const d of raw.dishes.slice(0, 8)) {
+      const rec = d as Record<string, unknown>;
+      const name = formatPlainValue(rec.name);
+      if (!name) continue;
+      const price = typeof rec.price === 'number' ? `₹${rec.price}` : 'Available';
+      results.push({ label: name, value: price });
+    }
+  } else if (Array.isArray(raw.orders)) {
+    for (const o of raw.orders.slice(0, 5)) {
+      const rec = o as Record<string, unknown>;
+      const rName = formatPlainValue(rec.restaurant_name) || 'Order';
+      const total = typeof rec.total === 'number' ? `₹${rec.total}` : 'Placed';
+      results.push({ label: rName, value: total });
+    }
+  } else {
+    const cartObj = (raw.cart && typeof raw.cart === 'object'
+      ? (raw.cart as Record<string, unknown>)
+      : raw) as Record<string, unknown>;
+    if (Array.isArray(cartObj.items)) {
+      for (const item of cartObj.items.slice(0, 8)) {
+        const rec = item as Record<string, unknown>;
+        const name = formatPlainValue(rec.name ?? rec.dish_name);
+        if (!name) continue;
+        const qty = typeof rec.quantity === 'number' ? rec.quantity : 1;
+        const lineTotal =
+          typeof rec.line_total === 'number'
+            ? `₹${rec.line_total}`
+            : typeof rec.price === 'number'
+              ? `₹${rec.price}`
+              : 'In cart';
+        results.push({ label: `${qty} × ${name}`, value: lineTotal });
+      }
+    }
+    if (typeof raw.total === 'number' && !Array.isArray(raw.items)) {
+      results.push({ label: 'Total', value: `₹${raw.total}` });
+    }
+    if (typeof raw.eta === 'number' && raw.eta > 0) {
+      results.push({ label: 'Estimated arrival', value: `${raw.eta} min` });
+    }
+  }
 
-interface SpeechRecognitionConstructorLike {
-  new (): SpeechRecognitionLike;
-}
-
-function getSpeechRecognitionCtor(): SpeechRecognitionConstructorLike | null {
-  if (typeof window === 'undefined') return null;
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionConstructorLike;
-    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
+  return {
+    ...(filters.length > 0 ? { filters } : {}),
+    ...(results.length > 0 ? { results } : {}),
   };
-  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function formatPlainToolLine(tc: ToolCallLog): string {
+  // Already formatted plain trace from server
+  if (
+    !tc.call.includes('(') &&
+    !tc.call.includes('_') &&
+    !tc.result.includes('_') &&
+    !/\b[A-Z]{2,}_[A-Z0-9_]+\b/.test(tc.result)
+  ) {
+    const cleanResult = tc.result.trim();
+    return cleanResult ? `${tc.call}: ${cleanResult}` : tc.call;
+  }
+
+  // Fallback for legacy persisted chat_messages rows
+  const detail = getLegacyPlainDetail(tc);
+  const name = tc.name ?? tc.call.split('(')[0].trim();
+  const labelMap: Record<string, string> = {
+    search_restaurants: 'Searched restaurants',
+    get_menu: 'Checked menu',
+    add_to_cart: 'Updated cart',
+    view_cart: 'Checked cart',
+    preview_order: 'Prepared order preview',
+    place_order: 'Placed order',
+    track_order: 'Checked order status',
+    cancel_order: 'Cancelled order',
+    list_orders: 'Checked order history',
+    get_usual: 'Checked usual dishes',
+  };
+  const prefix = labelMap[name] ?? 'Checked details';
+  if (name === 'search_restaurants' && detail.filters && detail.filters.length > 0) {
+    const filterSummary = detail.filters
+      .slice(0, 3)
+      .map((f) =>
+        f.label === 'Max price'
+          ? `under ${f.value}`
+          : f.label === 'Diet'
+            ? 'veg'
+            : f.value.toLowerCase(),
+      )
+      .join(', ');
+    const count = detail.results?.length ?? 0;
+    return `Searched ${filterSummary}${count > 0 ? `: ${count} ${count === 1 ? 'restaurant' : 'restaurants'}` : ''}`;
+  }
+  const cleanResult = tc.result
+    .replace(/\b[A-Z][A-Z0-9_]{3,}\b(?:\s*[:·-]\s*)?/g, '')
+    .replace(/\b[RDO]\d{3,}\b/g, '')
+    .replace(/\s*\(s\)/g, 's')
+    .replace(/\s*\(es\)/g, 'es')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleanResult ? `${prefix}: ${cleanResult}` : prefix;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = String(reader.result ?? '');
+      const base64 = result.includes(',') ? result.split(',')[1] : result;
+      resolve(base64);
+    };
+    reader.onerror = () => reject(new Error('Could not read recorded audio.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function formatRecordTime(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 interface ChatViewProps {
@@ -102,7 +248,7 @@ interface ChatViewProps {
   onSelectThread: (id: string) => void;
   onNewThread: () => Promise<void>;
   onDeleteThread: (id: string) => Promise<void>;
-  onThreadsChange: (threads: ChatThread[]) => void;
+  onThreadsChange: React.Dispatch<React.SetStateAction<ChatThread[]>>;
   onOrderPlaced?: (chatId: string, orderIds: string[]) => void;
 }
 
@@ -157,14 +303,21 @@ export function ChatView({
   ]);
 
   const [recording, setRecording] = useState(false);
-  const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-IN');
+  const [transcribing, setTranscribing] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [switchingModel, setSwitchingModel] = useState(false);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const sendingRef = useRef(false);
+  const sendEpochRef = useRef(0);
   const requestedDishIdsRef = useRef<Set<string>>(new Set());
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const baseInputRef = useRef('');
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const cancelRecordingRef = useRef(false);
   const activeThread =
     threads.find((thread) => thread.id === activeThreadId) ?? threads[0];
 
@@ -232,111 +385,196 @@ export function ChatView({
     setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const stopRecording = () => {
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
+  const cleanupRecorderMedia = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const stream = mediaStreamRef.current;
+    mediaStreamRef.current = null;
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+    }
+  };
+
+  const stopRecording = (discard = false) => {
+    cancelRecordingRef.current = discard;
+    const rec = mediaRecorderRef.current;
     setRecording(false);
-    if (rec) {
+    setRecordSeconds(0);
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (rec && rec.state !== 'inactive') {
       try {
         rec.stop();
       } catch {
-        // Ignore stop calls when recognition has already ended
+        cleanupRecorderMedia();
       }
+    } else {
+      cleanupRecorderMedia();
     }
   };
 
   useEffect(() => {
     return () => {
-      const rec = recognitionRef.current;
-      recognitionRef.current = null;
-      if (rec) {
+      cancelRecordingRef.current = true;
+      const rec = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (rec && rec.state !== 'inactive') {
         try {
-          rec.abort();
+          rec.stop();
         } catch {
-          // Ignore abort errors on unmount
+          // Ignore stop errors on unmount
         }
       }
+      cleanupRecorderMedia();
     };
   }, []);
 
-  const startRecording = () => {
-    if (recording || streaming) return;
+  const startRecording = async () => {
+    if (recording || transcribing || streaming) return;
     setVoiceError(null);
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
       setVoiceError(
-        'Voice input is not supported in this browser. Try Chrome, Edge, or Safari.',
+        'Voice recording is not supported in this browser. Try a recent version of Chrome, Edge, or Safari.',
       );
       return;
     }
 
-    let recognition: SpeechRecognitionLike;
+    let stream: MediaStream;
     try {
-      recognition = new Ctor();
-    } catch {
-      setVoiceError('Could not start voice recognition on this device.');
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setVoiceError(
+          'Microphone access was denied. Allow mic permission to record.',
+        );
+      } else if (name === 'NotFoundError') {
+        setVoiceError('No microphone was found on this device.');
+      } else {
+        setVoiceError('Could not access your microphone. Please try again.');
+      }
       return;
     }
 
-    baseInputRef.current = input.trim();
-    recognition.lang = voiceLang;
-    recognition.continuous = true;
-    recognition.interimResults = true;
-
-    recognition.onresult = (event) => {
-      const parts: string[] = [];
-      for (let i = 0; i < event.results.length; i++) {
-        const segment = event.results[i]?.[0]?.transcript?.trim();
-        if (segment) parts.push(segment);
+    const supportedMime = RECORD_MIME_CANDIDATES.find((m) => {
+      try {
+        return MediaRecorder.isTypeSupported(m);
+      } catch {
+        return false;
       }
-      const spoken = parts.join(' ').trim();
-      const base = baseInputRef.current;
-      // Fill the input box only — never auto-send
-      setInput(base ? (spoken ? `${base} ${spoken}` : base) : spoken);
-    };
+    });
 
-    recognition.onerror = (event) => {
-      if (event.error === 'aborted') return;
-      if (
-        event.error === 'not-allowed' ||
-        event.error === 'service-not-allowed'
-      ) {
-        setVoiceError(
-          'Microphone access was denied. Allow mic permission to speak.',
-        );
-      } else if (event.error === 'no-speech') {
-        setVoiceError('No speech detected. Please try again.');
-      } else if (event.error === 'audio-capture') {
-        setVoiceError('No microphone was found on this device.');
-      } else if (event.error === 'network') {
-        setVoiceError('Voice input needs an active internet connection.');
-      } else {
-        setVoiceError('Voice recognition stopped. Please try again.');
-      }
-      stopRecording();
-    };
-
-    recognition.onend = () => {
-      recognitionRef.current = null;
-      setRecording(false);
-    };
-
-    recognitionRef.current = recognition;
+    let recorder: MediaRecorder;
     try {
-      recognition.start();
-      setRecording(true);
+      recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
     } catch {
-      recognitionRef.current = null;
-      setRecording(false);
-      setVoiceError('Could not start microphone listening. Please try again.');
+      for (const track of stream.getTracks()) track.stop();
+      setVoiceError('Could not start audio recording on this device.');
+      return;
     }
-  };
 
-  const handleSelectVoiceLang = (lang: VoiceLang) => {
-    if (lang === voiceLang) return;
-    if (recording) stopRecording();
-    setVoiceError(null);
-    setVoiceLang(lang);
+    cancelRecordingRef.current = false;
+    audioChunksRef.current = [];
+    mediaStreamRef.current = stream;
+    mediaRecorderRef.current = recorder;
+    const captureEpoch = sendEpochRef.current;
+
+    recorder.ondataavailable = (ev: BlobEvent) => {
+      if (ev.data && ev.data.size > 0) {
+        audioChunksRef.current.push(ev.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      cleanupRecorderMedia();
+      mediaRecorderRef.current = null;
+      setRecording(false);
+      setRecordSeconds(0);
+      setVoiceError('Recording stopped unexpectedly. Please try again.');
+    };
+
+    recorder.onstop = () => {
+      const chunks = audioChunksRef.current;
+      audioChunksRef.current = [];
+      const effectiveMime =
+        recorder.mimeType || supportedMime || 'audio/webm';
+      mediaRecorderRef.current = null;
+      cleanupRecorderMedia();
+      setRecording(false);
+      setRecordSeconds(0);
+
+      if (cancelRecordingRef.current) return;
+      if (chunks.length === 0) {
+        setVoiceError('No audio was captured. Please try again.');
+        return;
+      }
+
+      const blob = new Blob(chunks, { type: effectiveMime });
+      if (blob.size < 200) {
+        setVoiceError('Recording was too short. Please hold a moment and speak.');
+        return;
+      }
+
+      void (async () => {
+        setTranscribing(true);
+        try {
+          const b64 = await blobToBase64(blob);
+          const transcript = (await transcribeAudio(b64, effectiveMime)).trim();
+          // Guard against late transcripts re-inserting text after user sent a message
+          if (sendEpochRef.current !== captureEpoch) return;
+          if (!transcript) {
+            setVoiceError('Could not catch any speech. Please try again.');
+            return;
+          }
+          // Fill the input box only — never auto-send
+          setInput((prev) => {
+            const existing = prev.trim();
+            return existing ? `${existing} ${transcript}` : transcript;
+          });
+          textareaRef.current?.focus();
+        } catch (err) {
+          if (sendEpochRef.current !== captureEpoch) return;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Voice transcription failed. Please try again.';
+          setVoiceError(msg);
+        } finally {
+          setTranscribing(false);
+        }
+      })();
+    };
+
+    try {
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+      const startedAt = Date.now();
+      recordTimerRef.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        setRecordSeconds(elapsed);
+        if (elapsed >= MAX_RECORD_SECONDS) {
+          stopRecording(false);
+        }
+      }, 500);
+    } catch {
+      cleanupRecorderMedia();
+      mediaRecorderRef.current = null;
+      setRecording(false);
+      setVoiceError('Could not start audio recording. Please try again.');
+    }
   };
 
   const handleSend = async (
@@ -344,6 +582,8 @@ export function ChatView({
     confirmAction?: 'confirm' | 'cancel',
     replaceErrorMsgId?: string,
   ) => {
+    const isManualInputSend =
+      rawText === undefined && !confirmAction && !replaceErrorMsgId;
     const content = (
       rawText ??
       (confirmAction === 'confirm'
@@ -354,11 +594,19 @@ export function ChatView({
     ).trim();
     if (!content || sendingRef.current || streaming || !activeThread) return;
 
-    if (recording) stopRecording();
+    if (recording) stopRecording(true);
 
     // Synchronous single-flight lock prevents double sends before React re-renders
     sendingRef.current = true;
-    if (!confirmAction && !replaceErrorMsgId) setInput('');
+    if (isManualInputSend) {
+      sendEpochRef.current += 1;
+      setInput('');
+      if (textareaRef.current) {
+        textareaRef.current.value = '';
+        textareaRef.current.style.height = 'auto';
+      }
+    }
+    setSwitchingModel(false);
     setStreaming(true);
 
     const isFirstMessage = activeThread.messages.length === 0;
@@ -401,17 +649,22 @@ export function ChatView({
     }
 
     const pushWorking = (nextTitle?: string) => {
-      const updated = threads.map((t) =>
-        t.id === activeThread.id
-          ? {
-              ...t,
-              title: nextTitle ?? t.title,
-              updatedAt: 'Just now',
-              messages: workingMessages,
-            }
-          : t,
+      const snapshot = workingMessages;
+      onThreadsChange((currentThreads) =>
+        currentThreads.map((t) => {
+          if (t.id !== activeThread.id) return t;
+          // Preserve any live order status lines appended by SSE during the turn
+          const liveOrderMsgs = t.messages.filter(
+            (m) => m.id.startsWith('live-') && !snapshot.some((s) => s.id === m.id),
+          );
+          return {
+            ...t,
+            title: nextTitle ?? t.title,
+            updatedAt: 'Just now',
+            messages: [...snapshot, ...liveOrderMsgs],
+          };
+        }),
       );
-      onThreadsChange(updated);
     };
 
     pushWorking();
@@ -429,6 +682,10 @@ export function ChatView({
       let sawError = false;
       for await (const event of stream) {
         if (event.type === 'tool') {
+          if (isModelSwitchTrace(event.toolCall)) {
+            setSwitchingModel(true);
+            continue;
+          }
           workingMessages = workingMessages.map((m) => {
             if (m.id !== assistantMsgId) return m;
             const existing = m.toolCalls ?? [];
@@ -536,6 +793,7 @@ export function ChatView({
       pushWorking();
     } finally {
       sendingRef.current = false;
+      setSwitchingModel(false);
       setStreaming(false);
     }
   };
@@ -656,100 +914,126 @@ export function ChatView({
                     msg.role === 'user' ? 'items-end' : 'items-start'
                   }`}
                 >
-                  {/* Visible expandable tool-call trace rows */}
-                  {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="mb-1.5 w-full space-y-1">
-                      {msg.toolCalls.map((tc) => {
-                        const open = Boolean(expandedTools[tc.id]);
-                        const isModelSwitch = tc.call.startsWith('model:');
-                        const isErr = Boolean(tc.isError);
-                        return (
-                          <div
-                            key={tc.id}
-                            className={`w-full rounded-lg border overflow-hidden transition-colors ${
-                              isModelSwitch
-                                ? 'bg-amber-50 border-amber-200 text-amber-900'
-                                : isErr
+                  {/* Plain-language expandable trace rows (legacy model-switch entries hidden) */}
+                  {(() => {
+                    const visibleTools = (msg.toolCalls ?? []).filter(
+                      (tc) => !isModelSwitchTrace(tc),
+                    );
+                    if (visibleTools.length === 0) return null;
+                    return (
+                      <div className="mb-1.5 w-full space-y-1">
+                        {visibleTools.map((tc) => {
+                          const open = Boolean(expandedTools[tc.id]);
+                          const isErr = Boolean(tc.isError);
+                          const plainLine = formatPlainToolLine(tc);
+                          const detail = getLegacyPlainDetail(tc);
+                          const hasDetail = Boolean(
+                            detail.filters?.length ||
+                              detail.results?.length ||
+                              detail.note,
+                          );
+                          return (
+                            <div
+                              key={tc.id}
+                              className={`w-full rounded-xl border overflow-hidden transition-colors ${
+                                isErr
                                   ? 'bg-[#fdf1ef] border-[#f5c7c2] text-[#a32218]'
                                   : 'bg-white border-[#e8e2da] text-[#66605a]'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              aria-expanded={open}
-                              onClick={() => toggleToolDetail(tc.id)}
-                              className={`w-full text-left px-3 py-1.5 font-mono text-[11px] flex items-center justify-between gap-2 transition-colors ${
-                                isModelSwitch
-                                  ? 'hover:bg-amber-100/70'
-                                  : isErr
-                                    ? 'hover:bg-[#fae2de]/60'
-                                    : 'hover:bg-[#f8f6f3]'
                               }`}
                             >
-                              <span className="inline-flex items-center gap-1.5 truncate">
-                                <Terminal
-                                  className={`h-3 w-3 shrink-0 ${
-                                    isModelSwitch
-                                      ? 'text-amber-600'
-                                      : isErr
-                                        ? 'text-[#e2372a]'
-                                        : 'text-[#8c847c]'
-                                  }`}
-                                />
-                                <span className="truncate">{tc.call}</span>
-                              </span>
-                              <span
-                                className={`inline-flex items-center gap-1 font-medium shrink-0 ${
-                                  isModelSwitch
-                                    ? 'text-amber-900'
-                                    : isErr
-                                      ? 'text-[#a32218]'
-                                      : 'text-[#1a1816]'
+                              <button
+                                type="button"
+                                aria-expanded={open}
+                                onClick={() => toggleToolDetail(tc.id)}
+                                className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors ${
+                                  isErr
+                                    ? 'hover:bg-[#fae2de]/60'
+                                    : 'hover:bg-[#f8f6f3]'
                                 }`}
                               >
-                                <span className="truncate max-w-[180px] sm:max-w-[260px]">
-                                  → {tc.result.split('·')[0].trim()}
+                                <span className="truncate font-medium text-[#1a1816]">
+                                  {plainLine}
                                 </span>
                                 <ChevronDown
-                                  className={`h-3 w-3 shrink-0 transition-transform ${
-                                    isModelSwitch
-                                      ? 'text-amber-600'
-                                      : isErr
-                                        ? 'text-[#e2372a]'
-                                        : 'text-[#8c847c]'
+                                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                                    isErr ? 'text-[#e2372a]' : 'text-[#8c847c]'
                                   } ${open ? 'rotate-180' : ''}`}
                                 />
-                              </span>
-                            </button>
-                            {open && (
-                              <div className="px-3 py-2 border-t border-current/10 bg-black/[0.02] font-mono text-[11px] space-y-2">
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-0.5">
-                                    Arguments
-                                  </div>
-                                  <pre className="whitespace-pre-wrap break-all text-[#1a1816]">
-                                    {tc.args !== undefined
-                                      ? JSON.stringify(tc.args, null, 2)
-                                      : tc.call}
-                                  </pre>
+                              </button>
+                              {open && (
+                                <div className="px-3 py-2.5 border-t border-current/10 bg-[#fcfbf9] text-xs space-y-2.5">
+                                  {detail.filters && detail.filters.length > 0 && (
+                                    <div>
+                                      <p className="text-[11px] font-semibold text-[#66605a] mb-1">
+                                        Filters
+                                      </p>
+                                      <dl className="space-y-1">
+                                        {detail.filters.map((item, idx) => (
+                                          <div
+                                            key={`${item.label}-${idx}`}
+                                            className="flex items-baseline justify-between gap-3"
+                                          >
+                                            <dt className="text-[#66605a] shrink-0">
+                                              {item.label}
+                                            </dt>
+                                            <dd className="text-[#1a1816] font-medium text-right">
+                                              {item.value}
+                                            </dd>
+                                          </div>
+                                        ))}
+                                      </dl>
+                                    </div>
+                                  )}
+                                  {detail.results && detail.results.length > 0 && (
+                                    <div>
+                                      <p className="text-[11px] font-semibold text-[#66605a] mb-1">
+                                        Results
+                                      </p>
+                                      <dl className="space-y-1 max-h-48 overflow-y-auto">
+                                        {detail.results.map((item, idx) => (
+                                          <div
+                                            key={`${item.label}-${idx}`}
+                                            className="flex items-baseline justify-between gap-3"
+                                          >
+                                            <dt className="text-[#1a1816] font-medium truncate">
+                                              {item.label}
+                                            </dt>
+                                            <dd className="text-[#66605a] text-right shrink-0 tabular-nums">
+                                              {item.value}
+                                            </dd>
+                                          </div>
+                                        ))}
+                                      </dl>
+                                    </div>
+                                  )}
+                                  {detail.note && (
+                                    <p className="text-[#a32218] font-medium">
+                                      {detail.note}
+                                    </p>
+                                  )}
+                                  {!hasDetail && (
+                                    <p className="text-[#66605a]">
+                                      {plainLine}
+                                    </p>
+                                  )}
                                 </div>
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-0.5">
-                                    Result
-                                  </div>
-                                  <pre className="whitespace-pre-wrap break-all max-h-48 overflow-y-auto text-[#1a1816]">
-                                    {tc.rawResult !== undefined
-                                      ? typeof tc.rawResult === 'string'
-                                        ? tc.rawResult
-                                        : JSON.stringify(tc.rawResult, null, 2)
-                                      : tc.result}
-                                  </pre>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Transient notice shown only while switching models during an active turn */}
+                  {msg.isStreaming && streaming && switchingModel && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="mb-1.5 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium"
+                    >
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600 shrink-0" />
+                      <span>Taking longer, switching model…</span>
                     </div>
                   )}
 
@@ -1003,78 +1287,63 @@ export function ChatView({
               </div>
             )}
 
-            <div className="flex items-center gap-1.5 sm:gap-2 bg-[#f8f6f3] rounded-2xl px-2 py-1.5 border border-[#e8e2da] focus-within:border-[#e2372a] focus-within:bg-white transition-colors">
+            <div className="flex items-end gap-2 bg-[#f8f6f3] rounded-2xl p-2 border border-[#e8e2da] focus-within:border-[#e2372a] focus-within:bg-white transition-colors">
               <textarea
+                ref={textareaRef}
                 rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  const el = e.target;
+                  el.style.height = 'auto';
+                  el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder={
                   recording
-                    ? `Listening (${voiceLang})… tap stop to edit`
-                    : orderConfirm !== 'none'
-                      ? 'Type "yes" to confirm or "no" to cancel...'
-                      : 'Ask Genie for dishes, prices, or place an order...'
+                    ? `Recording ${formatRecordTime(recordSeconds)}… tap stop`
+                    : transcribing
+                      ? 'Transcribing voice…'
+                      : orderConfirm !== 'none'
+                        ? 'Type "yes" to confirm or "no" to cancel…'
+                        : 'Ask Genie for dishes or place an order…'
                 }
                 aria-label="Message Genie"
-                className="flex-1 resize-none max-h-24 px-2 py-1.5 bg-transparent text-sm text-[#1a1816] placeholder-[#8c847c] focus:outline-none min-w-0"
+                className="flex-1 resize-none min-h-[42px] max-h-28 px-3 py-2 bg-transparent text-base sm:text-sm leading-snug text-[#1a1816] placeholder-[#8c847c] focus:outline-none min-w-0"
               />
-              <div
-                role="group"
-                aria-label="Voice language"
-                className="inline-flex items-center p-0.5 rounded-xl bg-white border border-[#e8e2da] shrink-0"
-              >
-                {(['en-IN', 'hi-IN'] as const).map((lang) => {
-                  const active = voiceLang === lang;
-                  return (
-                    <button
-                      key={lang}
-                      type="button"
-                      onClick={() => handleSelectVoiceLang(lang)}
-                      disabled={streaming}
-                      aria-pressed={active}
-                      aria-label={
-                        lang === 'en-IN' ? 'English (India)' : 'Hindi (India)'
-                      }
-                      title={lang}
-                      className={`h-8 px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${
-                        active
-                          ? 'bg-[#1a1816] text-white'
-                          : 'text-[#66605a] hover:text-[#1a1816]'
-                      }`}
-                    >
-                      {lang === 'en-IN' ? 'en-IN' : 'hi-IN'}
-                    </button>
-                  );
-                })}
-              </div>
               <button
                 type="button"
                 onClick={() => {
                   if (recording) {
-                    stopRecording();
+                    stopRecording(false);
                   } else {
-                    startRecording();
+                    void startRecording();
                   }
                 }}
-                disabled={streaming}
+                disabled={streaming || transcribing}
                 aria-label={
                   recording
-                    ? 'Stop voice input'
-                    : `Start voice input (${voiceLang})`
+                    ? 'Stop voice recording'
+                    : transcribing
+                      ? 'Transcribing voice'
+                      : 'Record voice message'
                 }
                 title={
                   recording
-                    ? 'Stop listening'
-                    : `Speak in ${voiceLang} (fills input)`
+                    ? `Stop (${formatRecordTime(recordSeconds)})`
+                    : transcribing
+                      ? 'Transcribing…'
+                      : 'Record voice (fills input)'
                 }
-                className={`h-9 w-9 rounded-xl flex items-center justify-center transition-colors shrink-0 disabled:opacity-50 ${
+                className={`h-10 w-10 rounded-xl flex items-center justify-center transition-colors shrink-0 disabled:opacity-50 ${
                   recording
                     ? 'bg-[#1a1816] text-white'
                     : 'bg-white border border-[#e8e2da] text-[#66605a] hover:text-[#e2372a] hover:border-[#f5c7c2]'
                 }`}
               >
-                {recording ? (
+                {transcribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : recording ? (
                   <Square className="h-3.5 w-3.5 fill-current" />
                 ) : (
                   <Mic className="h-4 w-4" />
@@ -1085,7 +1354,7 @@ export function ChatView({
                 onClick={() => void handleSend()}
                 disabled={!input.trim() || streaming}
                 aria-label="Send message"
-                className="h-9 w-9 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] disabled:bg-[#d8d0c7] text-white flex items-center justify-center transition-colors shrink-0"
+                className="h-10 w-10 rounded-xl bg-[#e2372a] hover:bg-[#c92d21] disabled:bg-[#d8d0c7] text-white flex items-center justify-center transition-colors shrink-0"
               >
                 <Send className="h-4 w-4" />
               </button>

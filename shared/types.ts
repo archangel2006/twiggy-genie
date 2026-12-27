@@ -188,6 +188,17 @@ export interface UnsafeDishConflict {
   reasons: string[];
 }
 
+export interface ToolCallDetailItem {
+  label: string;
+  value: string;
+}
+
+export interface ToolCallDetail {
+  filters?: ToolCallDetailItem[];
+  results?: ToolCallDetailItem[];
+  note?: string;
+}
+
 export interface ToolCallLog {
   id: string;
   call: string;
@@ -197,6 +208,7 @@ export interface ToolCallLog {
   args?: Record<string, unknown>;
   rawResult?: unknown;
   isError?: boolean;
+  detail?: ToolCallDetail;
 }
 
 export interface OrderNotification {

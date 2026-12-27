@@ -83,7 +83,7 @@ All 10 tables enable PostgreSQL Row Level Security with zero public policies (ba
 | `POST /api/orders/:id/cancel` | Bearer | Cancel order in `PLACED` or `ACCEPTED` state |
 | `GET`, `POST /api/chats`; `GET`, `DELETE /api/chats/:id` | Bearer | User-isolated chat threads |
 | `POST /api/chat` | Bearer | Streaming SSE Genie turn (`503 GEMINI_KEY_MISSING` if key unset; rate-limited 30 / 1m per user/IP) |
-| `POST /api/transcribe` | Bearer | Server-side audio transcription endpoint (10 MB body limit; chat UI currently uses browser Web Speech API `en-IN`/`hi-IN`) |
+| `POST /api/transcribe` | Bearer | Server-side Gemini audio transcription (10 MB limit, 20 / 1m per user/IP, auto-detects English/Hindi/Hinglish and returns Roman script) |
 | `ALL /mcp` | Bearer | Remote Streamable HTTP MCP server (`401` if missing/invalid; per-request auth, no shared token map, not rate-limited) |
 
 Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, `list_orders`, `get_usual`. Tool input schemas and error codes are documented in [docs/AGENT.md](docs/AGENT.md).

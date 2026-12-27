@@ -75,6 +75,8 @@ export default function App() {
   const lastOrderStatusRef = useRef<Map<string, string>>(new Map());
   const orderChatMapRef = useRef<Map<string, string>>(new Map());
   const seenNotificationsRef = useRef<Set<string>>(new Set());
+  const threadsRef = useRef<ChatThread[]>(threads);
+  threadsRef.current = threads;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -177,7 +179,7 @@ export default function App() {
         // Scope the single live status line strictly to the chat that placed this order
         const placingChatId =
           orderChatMapRef.current.get(event.order_id) ??
-          threads.find((t) => t.lastOrderId === event.order_id)?.id;
+          threadsRef.current.find((t) => t.lastOrderId === event.order_id)?.id;
 
         setNotifications((curr) => [
           {
@@ -228,7 +230,7 @@ export default function App() {
       unsubscribe();
       window.clearInterval(timer);
     };
-  }, [user, hasLiveOrders, refreshOrders, threads]);
+  }, [user, hasLiveOrders, refreshOrders]);
 
   const handleAuthComplete = async (completedUser: UserProfile) => {
     setUser(completedUser);
@@ -244,6 +246,11 @@ export default function App() {
     }
     setCart(updatedCart);
     setOrders(orderData);
+    for (const ch of resolvedChats) {
+      if (ch.lastOrderId) {
+        orderChatMapRef.current.set(ch.lastOrderId, ch.id);
+      }
+    }
     setThreads(resolvedChats);
     setActiveThreadId(resolvedChats[0]?.id ?? '');
     setActiveTab('home');
@@ -335,7 +342,9 @@ export default function App() {
     showToast(
       result.orders.length > 1
         ? `Placed ${result.orders.length} kitchen orders.`
-        : `Order ${result.orders[0].id} placed.`,
+        : result.orders[0]
+          ? `Order ${result.orders[0].id} placed.`
+          : 'Order placed.',
     );
   };
 
@@ -529,9 +538,13 @@ export default function App() {
         {activeTab === 'home' && (
           <LandingView
             user={user}
+            cart={cart.items}
+            onAddDish={(dish) => void handleAddDish(dish)}
+            onUpdateQty={(id, delta) => void handleUpdateQty(id, delta)}
             onOpenMenu={() => setActiveTab('menu')}
             onOpenChat={() => setActiveTab('chat')}
             onOpenOrders={() => setActiveTab('orders')}
+            onOpenProfile={() => setActiveTab('profile')}
           />
         )}
 

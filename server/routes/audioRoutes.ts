@@ -122,7 +122,7 @@ export function createAudioRouter(db: DbClient): Router {
               },
               {
                 type: 'text',
-                text: 'Transcribe this audio verbatim. Return only the spoken text with no extra commentary. If the audio is silent or unintelligible, return an empty string.',
+                text: 'Auto-detect the spoken language (English, Hindi, or Hinglish) and transcribe it accurately in Roman script (Latin letters) only. For Hindi or Hinglish speech, write natural Hinglish using English letters (for example: "ek plate paneer tikka do"). Never output Devanagari or other non-Latin scripts. Return only the spoken text with no quotes or commentary. If the audio is silent or unintelligible, return an empty string.',
               },
             ],
             store: false,
