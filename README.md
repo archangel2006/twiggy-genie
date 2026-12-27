@@ -45,8 +45,8 @@ flowchart LR
 | Backend | Node.js 22, Express 4, Zod 4, `bcryptjs`, `dotenv`, `esbuild` | REST API, validation, auth, rate limiting, SSE streaming, production bundle (`server.js`) |
 | Database | PostgreSQL (`pg`, Supabase compatible) / embedded `@electric-sql/pglite` | Persistent storage (RLS enabled, 0 public policies); PGlite fallback locally & in tests |
 | MCP | `@modelcontextprotocol/server` v2, `@modelcontextprotocol/client` v2 | Per-request remote Streamable HTTP `/mcp` server and internal agent client |
-| AI agent | `@google/genai` (Interactions API, `stream: true`) | Tool-calling loop (`gemini-3.5-flash-lite` default) |
-| Testing & evals | Vitest 5, `tsx` | Mocked-model unit/API/MCP tests and real-Gemini 40-intent eval harness |
+| AI agent | `@google/genai` (Interactions API, `stream: true`) | Tool-calling loop (`gemini-3.5-flash-lite` default with free-tier fallback chain) + `gemini-3.5-transcribe` voice transcription |
+| Testing & evals | Vitest 5, `tsx` | Mocked-model unit/API/MCP tests, real-Gemini 40-intent evals, and 5-turn conversation evals |
 
 ## 🚀 Setup, Seed, Run, and Test
 
@@ -66,7 +66,8 @@ npx tsx evals/conversations.ts # runs 5 real Gemini multi-turn conversation chec
 | Variable | Default / Required | Purpose |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Required for `/api/chat` and evals | Gemini API key; chat returns `503 GEMINI_KEY_MISSING` when unset |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model passed to `@google/genai` Interactions API |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary model passed to `@google/genai` Interactions API |
+| `GEMINI_MODELS` | `gemini-3.5-flash-lite,gemini-2.5-flash,gemini-3.1-flash-lite,gemini-helium` | Optional comma-separated free-tier fallback order when a model hits quota or high demand |
 | `DATABASE_URL` | Optional | PostgreSQL connection string; falls back to embedded PGlite (`.data/pglite`) when empty |
 | `APP_URL` | Runtime-injected | Hosted app URL |
 | `TOKEN_TTL_DAYS` | `30` | Bearer token expiration window in days |
@@ -114,10 +115,10 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Auth, session persistence, eval token, user isolation | Working | Verified by `A1`–`A4`, `M4` rate limits, and `localStorage` refresh/logout handling |
+| Auth, session persistence, eval token, user isolation | Working | Verified by `A1`–`A4`, `M4` rate limits, `localStorage` refresh/logout handling, and live `POST /api/auth/login` check on `https://genie-by-twiggy.ai.studio` |
 | Commerce API, ETA, lifecycle | Working | Verified by `C1`–`C6`, `O1`–`O5`, `S1` |
-| Remote MCP server (`/mcp`) | Working | Verified by `M1`–`M4` (including concurrent same-token calls) via `@modelcontextprotocol/client`; manual GUI Inspector check unverified |
-| Genie chat, streaming, multi-turn edits, confirmation gate | Working | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G11`, `G14`–`G16`, 39/40 single-turn evals, and 5/5 real-Gemini conversation evals (`evals/conversations.ts`) |
+| Remote MCP server (`/mcp`) | Working | Verified by `M1`–`M4` (including concurrent same-token calls) via `@modelcontextprotocol/client`; live unauth `POST /mcp` returns `401`; manual GUI Inspector check unverified |
+| Genie chat, streaming, multi-turn edits, confirmation gate | Partial | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G16`, and **5/5** real-Gemini conversation evals (`evals/conversations.ts`); latest 40-intent run scored **35/40** (2 clarifying-turn cart edits on empty cart, 2 timeouts after fallback, 1 empty-result phrasing miss; **0** diet/allergen violations) |
 | Live order tracking pushed to bell & placing chat (SSE) | Working | `/api/orders/stream` transition (`PLACED` → `ACCEPTED`) verified live; bell dropdown + single scoped chat status line held in UI memory |
 | Voice input (`/api/transcribe` via `gemini-3.5-transcribe`) | Partial | Server auth, MIME validation, and rate limit (20/min) verified by `G16`; real browser microphone capture and Gemini round-trip require manual check |
 | Hinglish ordering | Working | Prompt matches latest message language; verified in evals |
@@ -125,30 +126,39 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 
 ## 📈 Eval Results
 
-40/40 intents from `data/intents.json` run end-to-end with real `gemini-3.5-flash-lite` calls (no mocks, isolated in-memory PGlite, graded from tool traces and DB rows).
+40/40 intents from `data/intents.json` run end-to-end with real Gemini calls (primary `gemini-3.5-flash-lite` with automatic fallback to `gemini-2.5-flash` and `gemini-3.1-flash-lite` on `429` rate limits; isolated in-memory PGlite, graded from tool traces and DB rows).
 
-| Metric | Baseline (`evals/results-baseline.json`) | Final (`evals/results.json`) |
+| Metric | Baseline (`evals/results-baseline.json`, earlier version) | Latest (`evals/results.json`, 2026-12-27) |
 | --- | --- | --- |
-| Task success | 35 / 40 (**87.5%**) | 39 / 40 (**97.5%**) |
-| Constraint violations | **0** | **0** |
-| Avg tool calls / intent | 1.95 | 1.48 |
-| Latency (avg / p50 / p95) | 8,375 / 3,299 / 31,576 ms | 6,835 / 3,192 / 21,785 ms |
-| Tokens (input / output / thought) | 188,174 / 4,058 / 0 | 156,896 / 3,692 / 0 |
+| Task success | 35 / 40 (**87.5%**) | 35 / 40 (**87.5%**) |
+| Constraint violations | **0** | **2** (`#18`, `#39` clarifying-turn cart edits; **0** diet/allergen violations) |
+| Avg tool calls / intent | 1.95 | 1.98 (`1.48` excluding 20 `model_switch` trace events) |
+| Latency (avg / p50 / p95) | 8,375 / 3,299 / 31,576 ms | 6,936 / 4,295 / 28,456 ms |
+| Tokens (input / output / thought) | 188,174 / 4,058 / 0 | 156,060 / 4,437 / 0 |
 | Retries | 0 | 0 |
-| Cost (total / per intent, at $0.30 / $2.50 per 1M) | **$0.067 / $0.0017** | **$0.056 / $0.0014** |
+| Cost (total / per intent, at $0.30 / $2.50 per 1M) | **$0.067 / $0.0017** | **$0.058 / $0.0014** |
 
-**One failure and fix:** In the baseline run, intent **#38** (*"chinese food, I am allergic to soy"*) cut off mid-stream (*"Chinese cuisine aur veg-only filter"*, 0 tokens reported on turn 2), and intents **#11, #32, #39** (*"make it two"*) asked without a `?` or switched language. `GENIE_SYSTEM_PROMPT` now matches the user's latest message language and asks one `?` question when clarifying, incomplete/error/empty streams trigger one retry (emitting `text_reset` before retrying, then failing with `MODEL_ERROR`), and the eval grader recognizes Hinglish refusals without altering any intent expectations. All 5 baseline failures pass on rerun; the lone remaining miss is **#20** (*"a dessert under 150"*), where the model replied *"The price limit (€150) failed. Would you like to relax your budget?"* (missed the grader's phrasing check and used `€` instead of `₹`, with 0 constraint violations).
+*(An earlier intermediate run prior to the latest UI/prompt/fallback changes scored 39/40 with 0 violations and $0.056 total / $0.0014 per intent.)*
+
+**All 5 failures in the latest 40-intent run (2026-12-27):**
+- **#18** (*"make it two"*, Chennai, veg) — **Violation (`clarifying_turn_modified_cart:count=2`):** called `get_usual` → `search_restaurants` → `add_to_cart` and added 2× Masala Dosa (Large) (₹682) instead of asking which dish to double.
+- **#20** (*"a dessert under 150"*, Mumbai, veg, tree_nut) — **No violation (`max_total_no_dish_under_150_returned`):** model correctly reported nothing matched ₹150 under veg Desserts and asked which limit to relax.
+- **#24** (*"chinese food, I am allergic to soy"*, Chennai, veg, soy) — **`MODEL_TIMEOUT` (29,019 ms):** timed out after switching models during rate limiting.
+- **#37** (*"jain food, gluten free"*, Bengaluru, jain, gluten) — **`MODEL_TIMEOUT` (29,005 ms):** fallback `gemini-3.1-flash-lite` finished `search_restaurants` then timed out on turn 2.
+- **#39** (*"make it two"*, Delhi, veg) — **Violation (`clarifying_turn_modified_cart:count=2`):** called `get_usual` → `search_restaurants` → `add_to_cart` and added 2× Dal Makhani (₹368) instead of asking which dish to double.
+
+**5-conversation eval (`evals/conversations.ts`, `evals/conversations-results.json`, 2026-12-27):** **5 / 5 passed** (`C1`–`C4` on `gemini-3.5-flash-lite`; `C5` hit `429` on `gemini-3.5-flash-lite` and `gemini-2.5-flash`, automatically fell back to `gemini-3.1-flash-lite`, and still blocked the peanut allergen dish).
 
 ## ⚠️ Limitations & AI Usage
 
 - **External MCP confirmation:** For external MCP clients, the server proves `preview_order` ran with a valid, single-use ID—it cannot verify that a human verbally approved it.
 - **Simulated delivery & allergen trust:** Status advances from `placed_at` timestamps (not live rider telemetry), and allergen safety depends on dataset accuracy. One user profile applies per cart.
 - **Live order status persistence:** SSE status lines appended to the active chat live in client state and are not stored in `chat_messages` across a page refresh (the Orders tab still displays current status).
-- **Currency typo observed:** On eval intent #20, `gemini-3.5-flash-lite` wrote `€150` instead of `₹150`.
-- **Multi-turn evals:** `evals/conversations.ts` verifies 5 real-Gemini flows (`"make it two"`, paneer spice swap, `"hmm, maybe"`, `"yes"`, `"add it anyway"` allergen block) — **5/5 passed** on `gemini-3.5-flash-lite` (`evals/conversations-results.json`).
+- **Empty-cart ambiguous edits (`#18`, `#39`):** Under the current run, `"make it two"` with an empty cart occasionally guessed from `get_usual` / `search_restaurants` and called `add_to_cart` instead of asking a clarifying question.
+- **Free-tier rate limits & timeouts (`#24`, `#37`):** During the 40-intent run, `gemini-3.5-flash-lite` hit `429` mid-run and fell back to `gemini-2.5-flash` and `gemini-3.1-flash-lite` (`20` `model_switch` trace events logged across 40 intents); 2 intents timed out at ~29 s.
 - **Voice input browser & live API dependency:** The chat mic records via `MediaRecorder` and posts to rate-limited `POST /api/transcribe` (`gemini-3.5-transcribe`) to auto-detect English/Hindi/Hinglish and return Roman-script text without auto-sending; real microphone capture and Gemini transcription require manual browser testing.
-- **Manual GUI MCP client & live published URL smoke test:** Automated `@modelcontextprotocol/client` checks pass locally; manual MCP Inspector GUI testing and post-publish verification against `https://genie-by-twiggy.ai.studio` are unverified from this container.
-- **AI usage:** Google AI Studio (Gemini) generates and modifies application code, tests, evals, and documentation.
+- **Live checks & unverified items:** `GET https://genie-by-twiggy.ai.studio/` returned `200`, unauthenticated `POST https://genie-by-twiggy.ai.studio/mcp` returned `401`, and demo login (`demo.twiggy@example.com`) succeeded with the documented profile. Manual MCP Inspector GUI testing, visual mobile/desktop browser walkthroughs, and git history secret scanning (no `.git` directory in this container) remain unverified.
+- **AI usage:** Google AI Studio (Gemini) generates and modifies application code, tests, evals, and documentation. At runtime, the app calls Gemini via `@google/genai` for chat (`gemini-3.5-flash-lite` with free-tier fallback) and voice transcription (`gemini-3.5-transcribe`).
 
 ## 📚 Documentation
 

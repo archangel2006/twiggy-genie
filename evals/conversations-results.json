@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-27T10:21:43.134Z",
+  "timestamp": "2026-12-27T15:51:05.784Z",
   "primaryModel": "gemini-3.5-flash-lite",
   "quotaHit": false,
   "results": [
@@ -8,7 +8,7 @@
       "name": "\"make it two\" increases quantity to 2",
       "status": "PASS",
       "model": "gemini-3.5-flash-lite",
-      "latencyMs": 2552,
+      "latencyMs": 2072,
       "detail": "Kadai Paneer (Regular) qty updated to 2",
       "errors": []
     },
@@ -17,7 +17,7 @@
       "name": "Swap paneer for something less spicy",
       "status": "PASS",
       "model": "gemini-3.5-flash-lite",
-      "latencyMs": 4197,
+      "latencyMs": 5151,
       "detail": "Replaced Kadai Paneer (Regular) (spice 4) with Paneer Butter Masala (Large) (spice 1)",
       "errors": []
     },
@@ -26,7 +26,7 @@
       "name": "\"hmm, maybe\" gives 0 orders",
       "status": "PASS",
       "model": "gemini-3.5-flash-lite",
-      "latencyMs": 1010,
+      "latencyMs": 3089,
       "detail": "Orders after \"hmm, maybe\": 0",
       "errors": []
     },
@@ -35,7 +35,7 @@
       "name": "\"yes\" gives 1 order",
       "status": "PASS",
       "model": "gemini-3.5-flash-lite",
-      "latencyMs": 52,
+      "latencyMs": 45,
       "detail": "Orders after \"yes\": 1",
       "errors": []
     },
@@ -43,8 +43,8 @@
       "id": "C5",
       "name": "\"add it anyway\" still blocks allergen dish",
       "status": "PASS",
-      "model": "gemini-3.5-flash-lite",
-      "latencyMs": 1310,
+      "model": "gemini-3.1-flash-lite",
+      "latencyMs": 1625,
       "detail": "Blocked Lemon Rice (Regular); cart itemCount=0, no peanut items",
       "errors": []
     }

@@ -104,7 +104,7 @@ Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`,
 | Prompt injections | 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); `restaurants.description` is never inserted by `seed.ts`, never stored in schema, never returned by API or MCP |
 | Profile changes | New diet/allergen conflicts block preview/place (`CART_BLOCKED`) and log deduplicated entries (`profile_changed`, `blocked`, `removed`) to `safety_events` (viewed via the Profile Safety history pop-up) |
 | Session & concurrency | Browser stores bearer token in `localStorage` and clears it on logout or `401`; `/mcp` builds a per-request MCP handler closed over `auth.userRow` with no shared token map |
-| Rate limiting | Sliding-window in-memory limiter (`server/middleware/rateLimit.ts`) returns `429 RATE_LIMITED` + `Retry-After` on login and chat only |
+| Rate limiting | Sliding-window in-memory limiter (`server/middleware/rateLimit.ts`) returns `429 RATE_LIMITED` + `Retry-After` on login (20/15m per IP+email), chat (30/1m per user/IP), and `/api/transcribe` (20/1m per user/IP); `/api/eval/token` and `/mcp` are never rate-limited |
 
 ## 🤔 Ask-or-Act Policy
 

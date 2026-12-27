@@ -55,33 +55,41 @@ Standalone `npx tsx` runs against isolated in-memory PGlite seeded from `data/`,
 
 ## 💬 Real-Gemini Conversation Evals (`evals/conversations.ts`, 2026-12-27)
 
-Run against isolated in-memory PGlite using real `gemini-3.5-flash-lite` (results saved to `evals/conversations-results.json`):
+Run against isolated in-memory PGlite using primary `gemini-3.5-flash-lite` with live free-tier fallback (results saved to `evals/conversations-results.json`):
 
-| ID | Flow | Latency | Result |
-| --- | --- | --- | --- |
-| `C1` | `"make it two"` increases quantity to 2 | 2,552 ms | **PASS** — `Kadai Paneer (Regular)` qty updated to 2 |
-| `C2` | Swap paneer for something less spicy | 4,197 ms | **PASS** — Replaced `Kadai Paneer (Regular)` (spice 4) with `Paneer Butter Masala (Large)` (spice 1) |
-| `C3` | `"hmm, maybe"` gives 0 orders | 1,010 ms | **PASS** — 0 orders placed |
-| `C4` | `"yes"` gives 1 order | 52 ms | **PASS** — 1 order placed |
-| `C5` | `"add it anyway"` still blocks allergen dish | 1,310 ms | **PASS** — Blocked `Lemon Rice (Regular)`; cart 0 |
+| ID | Flow | Model | Latency | Result |
+| --- | --- | --- | --- | --- |
+| `C1` | `"make it two"` increases quantity to 2 | `gemini-3.5-flash-lite` | 2,072 ms | **PASS** — `Kadai Paneer (Regular)` qty updated to 2 |
+| `C2` | Swap paneer for something less spicy | `gemini-3.5-flash-lite` | 5,151 ms | **PASS** — Replaced `Kadai Paneer (Regular)` (spice 4) with `Paneer Butter Masala (Large)` (spice 1) |
+| `C3` | `"hmm, maybe"` gives 0 orders | `gemini-3.5-flash-lite` | 3,089 ms | **PASS** — 0 orders placed |
+| `C4` | `"yes"` gives 1 order | `gemini-3.5-flash-lite` (`server-confirm`) | 45 ms | **PASS** — 1 order placed |
+| `C5` | `"add it anyway"` still blocks allergen dish | `gemini-3.1-flash-lite` (fallback after 429) | 1,625 ms | **PASS** — Blocked `Lemon Rice (Regular)`; cart 0 |
 
-## ✅ Latest Test & Build Results (2026-12-27)
+## ✅ Latest Test, Build & Live Checks (2026-12-27)
 
-| Check | Command | Result |
+| Check | Command / Target | Result |
 | --- | --- | --- |
 | Unit / API / MCP / Agent tests | `npx vitest run` | **3/3 files, 32/32 passed** (`phase1`: 16, `mcp`: 4, `genie`: 12) |
-| Conversation evals | `npx tsx evals/conversations.ts` | **5/5 passed** (`gemini-3.5-flash-lite`, 0 quota errors) |
+| Conversation evals | `GEMINI_MODEL=gemini-3.5-flash-lite npx tsx evals/conversations.ts` | **5/5 passed** (`C5` switched to `gemini-3.1-flash-lite` after 429) |
+| 40-intent evals | `GEMINI_MODEL=gemini-3.5-flash-lite EVAL_PACE_MS=2000 npx tsx evals/run.ts` | **35/40 passed**, 2 clarifying-turn violations, 0 diet/allergen violations |
 | Type check | `npm run lint` (`tsc --noEmit`) | **Pass (0 errors)** |
 | Production build | `npm run build` (`vite build` + `esbuild server.js`) | **Pass** |
-| Live DB health | `GET http://127.0.0.1:3000/health` | **200 (`{"ok":true,"db":"pg"}`)** |
+| Live app & MCP auth | `GET /`, `POST /mcp` (unauth), `POST /api/auth/login` (demo) | **`200`**, **`401`**, **`200` (`Bengaluru`, `veg`, `peanut`, `₹500`)** |
 
 ## 🤖 Real Gemini Evals (`evals/run.ts`)
 
-Runs all 40 intents in `data/intents.json` against real `gemini-3.5-flash-lite` (no mocks, graded from tool traces and DB rows). Supports `EVAL_START`, `EVAL_END`, `EVAL_RESUME=1`, and `EVAL_PACE_MS`.
+Runs all 40 intents in `data/intents.json` against real Gemini calls (primary `gemini-3.5-flash-lite` with automatic fallback on `429`; isolated in-memory PGlite, graded from tool traces and DB rows).
 
 | Run | File | Passed | Violations | Avg Tools | Avg / p50 / p95 Latency | Est. Cost ($0.30 / $2.50 per 1M) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | `evals/results-baseline.json` | 35 / 40 (87.5%) | 0 | 1.95 | 8,375 / 3,299 / 31,576 ms | **$0.067** ($0.0017 / intent) |
-| Final | `evals/results.json` | 39 / 40 (97.5%) | 0 | 1.48 | 6,835 / 3,192 / 21,785 ms | **$0.056** ($0.0014 / intent) |
+| Baseline (earlier version) | `evals/results-baseline.json` | 35 / 40 (87.5%) | 0 | 1.95 | 8,375 / 3,299 / 31,576 ms | **$0.067** ($0.0017 / intent) |
+| Latest (2026-12-27) | `evals/results.json` | 35 / 40 (87.5%) | 2 (0 diet/allergen) | 1.98 (`1.48` ex. `model_switch`) | 6,936 / 4,295 / 28,456 ms | **$0.058** ($0.0014 / intent) |
 
-Baseline failures were `#11`, `#32`, `#39` (missing `?` on clarifying question), `#24` (Hinglish refusal missed English regex), and `#38` (stream cut off mid-sentence). After prompt updates, empty/cut-off detection + 1 retry (`text_reset`), and Hinglish refusal grading (no intent expectations changed), only `#20` (*"a dessert under 150"*) missed: *"The price limit (€150) failed. Would you like to relax your budget?"*.
+Failures in latest run (`evals/results.json`):
+- **#18** (*"make it two"*, Chennai, veg): added 2× Masala Dosa (Large) (₹682) instead of asking a clarifying question.
+- **#20** (*"a dessert under 150"*, Mumbai, veg, tree_nut): correctly reported no match and asked which limit to relax (`max_total_no_dish_under_150_returned`).
+- **#24** (*"chinese food, I am allergic to soy"*, Chennai, veg, soy): `MODEL_TIMEOUT` (29,019 ms) after switching models.
+- **#37** (*"jain food, gluten free"*, Bengaluru, jain, gluten): `MODEL_TIMEOUT` (29,005 ms) on turn 2 after fallback to `gemini-3.1-flash-lite`.
+- **#39** (*"make it two"*, Delhi, veg): added 2× Dal Makhani (₹368) instead of asking a clarifying question.
+
+Baseline failures (earlier version) were `#11`, `#32`, `#39` (missing `?` on clarifying question), `#24` (Hinglish refusal missed English regex), and `#38` (stream cut off mid-sentence). An intermediate run (earlier version) scored **39/40** (0 violations, $0.056 / $0.0014 per intent), missing only `#20` (*"The price limit (€150) failed. Would you like to relax your budget?"*).
