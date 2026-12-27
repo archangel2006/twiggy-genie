@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Clock,
   Flame,
+  Mic,
   Minus,
   PanelLeft,
   Plus,
@@ -11,6 +12,7 @@ import {
   Send,
   ShieldCheck,
   ShoppingBag,
+  Square,
   SquarePen,
   Star,
   Terminal,
@@ -36,6 +38,56 @@ import {
 import { CartPanelContent } from '../cart/CartPanelContent';
 import { DishImage } from '../layout/DishImage';
 
+type VoiceLang = 'en-IN' | 'hi-IN';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  readonly length: number;
+  [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike {
+  readonly results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  readonly error: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+interface SpeechRecognitionConstructorLike {
+  new (): SpeechRecognitionLike;
+}
+
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructorLike | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructorLike;
+    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
 interface ChatViewProps {
   user: UserProfile;
   cart: CartSummary;
@@ -51,6 +103,7 @@ interface ChatViewProps {
   onNewThread: () => Promise<void>;
   onDeleteThread: (id: string) => Promise<void>;
   onThreadsChange: (threads: ChatThread[]) => void;
+  onOrderPlaced?: (chatId: string, orderIds: string[]) => void;
 }
 
 const STARTER_QUESTIONS = [
@@ -82,6 +135,7 @@ export function ChatView({
   onNewThread,
   onDeleteThread,
   onThreadsChange,
+  onOrderPlaced,
 }: ChatViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
@@ -102,9 +156,15 @@ export function ChatView({
     'Check my cart',
   ]);
 
+  const [recording, setRecording] = useState(false);
+  const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-IN');
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const sendingRef = useRef(false);
   const requestedDishIdsRef = useRef<Set<string>>(new Set());
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const baseInputRef = useRef('');
   const activeThread =
     threads.find((thread) => thread.id === activeThreadId) ?? threads[0];
 
@@ -172,6 +232,113 @@ export function ChatView({
     setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const stopRecording = () => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    setRecording(false);
+    if (rec) {
+      try {
+        rec.stop();
+      } catch {
+        // Ignore stop calls when recognition has already ended
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      if (rec) {
+        try {
+          rec.abort();
+        } catch {
+          // Ignore abort errors on unmount
+        }
+      }
+    };
+  }, []);
+
+  const startRecording = () => {
+    if (recording || streaming) return;
+    setVoiceError(null);
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setVoiceError(
+        'Voice input is not supported in this browser. Try Chrome, Edge, or Safari.',
+      );
+      return;
+    }
+
+    let recognition: SpeechRecognitionLike;
+    try {
+      recognition = new Ctor();
+    } catch {
+      setVoiceError('Could not start voice recognition on this device.');
+      return;
+    }
+
+    baseInputRef.current = input.trim();
+    recognition.lang = voiceLang;
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event) => {
+      const parts: string[] = [];
+      for (let i = 0; i < event.results.length; i++) {
+        const segment = event.results[i]?.[0]?.transcript?.trim();
+        if (segment) parts.push(segment);
+      }
+      const spoken = parts.join(' ').trim();
+      const base = baseInputRef.current;
+      // Fill the input box only — never auto-send
+      setInput(base ? (spoken ? `${base} ${spoken}` : base) : spoken);
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'aborted') return;
+      if (
+        event.error === 'not-allowed' ||
+        event.error === 'service-not-allowed'
+      ) {
+        setVoiceError(
+          'Microphone access was denied. Allow mic permission to speak.',
+        );
+      } else if (event.error === 'no-speech') {
+        setVoiceError('No speech detected. Please try again.');
+      } else if (event.error === 'audio-capture') {
+        setVoiceError('No microphone was found on this device.');
+      } else if (event.error === 'network') {
+        setVoiceError('Voice input needs an active internet connection.');
+      } else {
+        setVoiceError('Voice recognition stopped. Please try again.');
+      }
+      stopRecording();
+    };
+
+    recognition.onend = () => {
+      recognitionRef.current = null;
+      setRecording(false);
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+      setRecording(true);
+    } catch {
+      recognitionRef.current = null;
+      setRecording(false);
+      setVoiceError('Could not start microphone listening. Please try again.');
+    }
+  };
+
+  const handleSelectVoiceLang = (lang: VoiceLang) => {
+    if (lang === voiceLang) return;
+    if (recording) stopRecording();
+    setVoiceError(null);
+    setVoiceLang(lang);
+  };
+
   const handleSend = async (
     rawText?: string,
     confirmAction?: 'confirm' | 'cancel',
@@ -186,6 +353,8 @@ export function ChatView({
           : input)
     ).trim();
     if (!content || sendingRef.current || streaming || !activeThread) return;
+
+    if (recording) stopRecording();
 
     // Synchronous single-flight lock prevents double sends before React re-renders
     sendingRef.current = true;
@@ -327,6 +496,7 @@ export function ChatView({
             void onRefreshCart();
           }
           if (event.orderPlacedIds && event.orderPlacedIds.length > 0) {
+            onOrderPlaced?.(activeThread.id, event.orderPlacedIds);
             void onRefreshOrders();
           }
         }
@@ -486,52 +656,98 @@ export function ChatView({
                     msg.role === 'user' ? 'items-end' : 'items-start'
                   }`}
                 >
-                  {/* Visible tool-call lines */}
+                  {/* Visible expandable tool-call trace rows */}
                   {msg.toolCalls && msg.toolCalls.length > 0 && (
                     <div className="mb-1.5 w-full space-y-1">
                       {msg.toolCalls.map((tc) => {
-                        const open = expandedTools[tc.id];
+                        const open = Boolean(expandedTools[tc.id]);
                         const isModelSwitch = tc.call.startsWith('model:');
+                        const isErr = Boolean(tc.isError);
                         return (
-                          <button
+                          <div
                             key={tc.id}
-                            type="button"
-                            onClick={() => toggleToolDetail(tc.id)}
-                            className={`w-full text-left px-3 py-1.5 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-2 transition-colors ${
+                            className={`w-full rounded-lg border overflow-hidden transition-colors ${
                               isModelSwitch
-                                ? 'bg-amber-50 border-amber-200 hover:bg-amber-100/70 text-amber-900'
-                                : 'bg-white border-[#e8e2da] hover:bg-[#f8f6f3] text-[#66605a]'
+                                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                : isErr
+                                  ? 'bg-[#fdf1ef] border-[#f5c7c2] text-[#a32218]'
+                                  : 'bg-white border-[#e8e2da] text-[#66605a]'
                             }`}
                           >
-                            <span className="inline-flex items-center gap-1.5 truncate">
-                              <Terminal
-                                className={`h-3 w-3 shrink-0 ${
-                                  isModelSwitch
-                                    ? 'text-amber-600'
-                                    : 'text-[#8c847c]'
-                                }`}
-                              />
-                              <span className="truncate">{tc.call}</span>
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 font-medium shrink-0 ${
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              onClick={() => toggleToolDetail(tc.id)}
+                              className={`w-full text-left px-3 py-1.5 font-mono text-[11px] flex items-center justify-between gap-2 transition-colors ${
                                 isModelSwitch
-                                  ? 'text-amber-900'
-                                  : 'text-[#1a1816]'
+                                  ? 'hover:bg-amber-100/70'
+                                  : isErr
+                                    ? 'hover:bg-[#fae2de]/60'
+                                    : 'hover:bg-[#f8f6f3]'
                               }`}
                             >
-                              <span>
-                                → {open ? tc.result : tc.result.split('·')[0].trim()}
+                              <span className="inline-flex items-center gap-1.5 truncate">
+                                <Terminal
+                                  className={`h-3 w-3 shrink-0 ${
+                                    isModelSwitch
+                                      ? 'text-amber-600'
+                                      : isErr
+                                        ? 'text-[#e2372a]'
+                                        : 'text-[#8c847c]'
+                                  }`}
+                                />
+                                <span className="truncate">{tc.call}</span>
                               </span>
-                              <ChevronDown
-                                className={`h-3 w-3 transition-transform ${
+                              <span
+                                className={`inline-flex items-center gap-1 font-medium shrink-0 ${
                                   isModelSwitch
-                                    ? 'text-amber-600'
-                                    : 'text-[#8c847c]'
-                                } ${open ? 'rotate-180' : ''}`}
-                              />
-                            </span>
-                          </button>
+                                    ? 'text-amber-900'
+                                    : isErr
+                                      ? 'text-[#a32218]'
+                                      : 'text-[#1a1816]'
+                                }`}
+                              >
+                                <span className="truncate max-w-[180px] sm:max-w-[260px]">
+                                  → {tc.result.split('·')[0].trim()}
+                                </span>
+                                <ChevronDown
+                                  className={`h-3 w-3 shrink-0 transition-transform ${
+                                    isModelSwitch
+                                      ? 'text-amber-600'
+                                      : isErr
+                                        ? 'text-[#e2372a]'
+                                        : 'text-[#8c847c]'
+                                  } ${open ? 'rotate-180' : ''}`}
+                                />
+                              </span>
+                            </button>
+                            {open && (
+                              <div className="px-3 py-2 border-t border-current/10 bg-black/[0.02] font-mono text-[11px] space-y-2">
+                                <div>
+                                  <div className="text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-0.5">
+                                    Arguments
+                                  </div>
+                                  <pre className="whitespace-pre-wrap break-all text-[#1a1816]">
+                                    {tc.args !== undefined
+                                      ? JSON.stringify(tc.args, null, 2)
+                                      : tc.call}
+                                  </pre>
+                                </div>
+                                <div>
+                                  <div className="text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-0.5">
+                                    Result
+                                  </div>
+                                  <pre className="whitespace-pre-wrap break-all max-h-48 overflow-y-auto text-[#1a1816]">
+                                    {tc.rawResult !== undefined
+                                      ? typeof tc.rawResult === 'string'
+                                        ? tc.rawResult
+                                        : JSON.stringify(tc.rawResult, null, 2)
+                                      : tc.result}
+                                  </pre>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -577,10 +793,27 @@ export function ChatView({
                     )}
                   </div>
 
-                  {/* Compact horizontal dish recommendations with skeleton loading state */}
+                  {/* Compact horizontal dish recommendations — capped at 3 distinct dishes */}
                   {msg.dishIds && msg.dishIds.length > 0 && (
                     <div className="mt-2.5 w-full space-y-2">
-                      {msg.dishIds.map((dishId) => {
+                      {(() => {
+                        const seenIds = new Set<string>();
+                        const seenNames = new Set<string>();
+                        const uniqueIds: string[] = [];
+                        for (const id of msg.dishIds) {
+                          if (seenIds.has(id)) continue;
+                          const cached = dishCache[id];
+                          if (cached) {
+                            const key = cached.name.trim().toLowerCase();
+                            if (seenNames.has(key)) continue;
+                            seenNames.add(key);
+                          }
+                          seenIds.add(id);
+                          uniqueIds.push(id);
+                          if (uniqueIds.length >= 3) break;
+                        }
+                        return uniqueIds;
+                      })().map((dishId) => {
                         const dish = dishCache[dishId];
                         if (!dish) {
                           if (!hydratingIds[dishId]) return null;
@@ -756,20 +989,97 @@ export function ChatView({
               ))}
             </div>
 
-            <div className="flex items-center gap-2 bg-[#f8f6f3] rounded-2xl px-2 py-1.5 border border-[#e8e2da] focus-within:border-[#e2372a] focus-within:bg-white transition-colors">
+            {voiceError && (
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#fdf1ef] border border-[#f5c7c2] text-[#a32218] text-xs">
+                <span className="truncate">{voiceError}</span>
+                <button
+                  type="button"
+                  onClick={() => setVoiceError(null)}
+                  aria-label="Dismiss voice error"
+                  className="shrink-0 p-0.5 hover:opacity-70"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 sm:gap-2 bg-[#f8f6f3] rounded-2xl px-2 py-1.5 border border-[#e8e2da] focus-within:border-[#e2372a] focus-within:bg-white transition-colors">
               <textarea
                 rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  orderConfirm !== 'none'
-                    ? 'Type "yes" to confirm or "no" to cancel...'
-                    : 'Ask Genie for dishes, prices, or place an order...'
+                  recording
+                    ? `Listening (${voiceLang})… tap stop to edit`
+                    : orderConfirm !== 'none'
+                      ? 'Type "yes" to confirm or "no" to cancel...'
+                      : 'Ask Genie for dishes, prices, or place an order...'
                 }
                 aria-label="Message Genie"
-                className="flex-1 resize-none max-h-24 px-2 py-1.5 bg-transparent text-sm text-[#1a1816] placeholder-[#8c847c] focus:outline-none"
+                className="flex-1 resize-none max-h-24 px-2 py-1.5 bg-transparent text-sm text-[#1a1816] placeholder-[#8c847c] focus:outline-none min-w-0"
               />
+              <div
+                role="group"
+                aria-label="Voice language"
+                className="inline-flex items-center p-0.5 rounded-xl bg-white border border-[#e8e2da] shrink-0"
+              >
+                {(['en-IN', 'hi-IN'] as const).map((lang) => {
+                  const active = voiceLang === lang;
+                  return (
+                    <button
+                      key={lang}
+                      type="button"
+                      onClick={() => handleSelectVoiceLang(lang)}
+                      disabled={streaming}
+                      aria-pressed={active}
+                      aria-label={
+                        lang === 'en-IN' ? 'English (India)' : 'Hindi (India)'
+                      }
+                      title={lang}
+                      className={`h-8 px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#1a1816] text-white'
+                          : 'text-[#66605a] hover:text-[#1a1816]'
+                      }`}
+                    >
+                      {lang === 'en-IN' ? 'en-IN' : 'hi-IN'}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (recording) {
+                    stopRecording();
+                  } else {
+                    startRecording();
+                  }
+                }}
+                disabled={streaming}
+                aria-label={
+                  recording
+                    ? 'Stop voice input'
+                    : `Start voice input (${voiceLang})`
+                }
+                title={
+                  recording
+                    ? 'Stop listening'
+                    : `Speak in ${voiceLang} (fills input)`
+                }
+                className={`h-9 w-9 rounded-xl flex items-center justify-center transition-colors shrink-0 disabled:opacity-50 ${
+                  recording
+                    ? 'bg-[#1a1816] text-white'
+                    : 'bg-white border border-[#e8e2da] text-[#66605a] hover:text-[#e2372a] hover:border-[#f5c7c2]'
+                }`}
+              >
+                {recording ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => void handleSend()}

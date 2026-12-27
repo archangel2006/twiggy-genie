@@ -4,12 +4,17 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   clearModelCooldowns,
   runGenieTurn,
+  selectMatchingDishIds,
   type GenieModelClient,
 } from '../server/agent/genieAgent.ts';
 import { createApp } from '../server/app.ts';
 import { config } from '../server/config.ts';
 import { createPGliteDb, type DbClient } from '../server/db/client.ts';
 import { seedDatabase } from '../server/db/seed.ts';
+import {
+  listSafetyEvents,
+  logSafetyEvent,
+} from '../server/services/safetyService.ts';
 
 interface ParsedSseEvent {
   event: string;
@@ -737,6 +742,132 @@ describe('Phase 2 (Step 2): Genie Agent & /api/chat', () => {
       events2.some((e) => e.type === 'tool_result' && e.data.name === 'model_switch'),
     ).toBe(true);
     clearModelCooldowns();
+  });
+
+  it('G16: card matching caps at 3 unique dishes, tool trace carries args/rawResult, safety events dedupe, transcribe validates', async () => {
+    // 1. selectMatchingDishIds returns at most 3 distinct dishes mentioned in reply
+    const sampleDishes = [
+      { id: 'D1', name: 'Paneer Tikka', restaurant_id: 'R1', restaurant_name: 'A', price: 220, spice_level: 3 },
+      { id: 'D2', name: 'Paneer Tikka', restaurant_id: 'R2', restaurant_name: 'B', price: 240, spice_level: 3 },
+      { id: 'D3', name: 'Masala Dosa', restaurant_id: 'R1', restaurant_name: 'A', price: 120, spice_level: 2 },
+      { id: 'D4', name: 'Dal Makhani', restaurant_id: 'R3', restaurant_name: 'C', price: 260, spice_level: 1 },
+      { id: 'D5', name: 'Veg Biryani', restaurant_id: 'R4', restaurant_name: 'D', price: 280, spice_level: 3 },
+      { id: 'D6', name: 'Idli Sambar', restaurant_id: 'R5', restaurant_name: 'E', price: 90, spice_level: 1 },
+    ];
+    expect(
+      selectMatchingDishIds(
+        'Try Veg Biryani, Paneer Tikka, Masala Dosa, or Dal Makhani.',
+        sampleDishes,
+      ),
+    ).toEqual(['D5', 'D1', 'D3']);
+    expect(selectMatchingDishIds('Which cuisine would you like?', sampleDishes)).toEqual([]);
+
+    // 2. tool_result carries full args and rawResult for expandable trace panel
+    const user = await createEvalUser({
+      diet: 'veg',
+      allergens: ['peanut'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    const chatRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ title: 'Trace test' }),
+    });
+    const { chat } = (await chatRes.json()) as { chat: { id: string } };
+    const userRowRes = await db.query<any>(`SELECT * FROM users WHERE id = $1`, [
+      user.user.id,
+    ]);
+    let callCount = 0;
+    const toolTraceClient: GenieModelClient = {
+      async createInteraction() {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            status: 'requires_action',
+            steps: [
+              {
+                type: 'function_call',
+                id: 'tc-view-1',
+                name: 'view_cart',
+                arguments: {},
+              },
+            ],
+          };
+        }
+        return {
+          status: 'completed',
+          output_text: 'Your cart is empty.',
+          steps: [
+            {
+              type: 'model_output',
+              content: [{ type: 'text', text: 'Your cart is empty.' }],
+            },
+          ],
+        };
+      },
+    };
+    const traceEvents: Array<{ type: string; data: Record<string, unknown> }> = [];
+    await runGenieTurn({
+      db,
+      userRow: userRowRes.rows[0],
+      userToken: user.token,
+      mcpBaseUrl: baseUrl,
+      chatId: chat.id,
+      message: 'check my cart',
+      modelClientOverride: toolTraceClient,
+      emit: (ev) => traceEvents.push(ev),
+    });
+    const tr = traceEvents.find((e) => e.type === 'tool_result');
+    const tcLog = tr?.data.toolCall as {
+      name?: string;
+      args?: Record<string, unknown>;
+      rawResult?: Record<string, unknown>;
+    };
+    expect(tcLog?.name).toBe('view_cart');
+    expect(tcLog?.args).toEqual({});
+    expect(tcLog?.rawResult).toHaveProperty('item_count', 0);
+
+    // 3. Duplicate safety events within 60s collapse to 1 row
+    await logSafetyEvent(db, {
+      userId: user.user.id,
+      dishId: null,
+      reason: 'Contains allergen: peanut',
+      action: 'blocked',
+      source: 'web',
+    });
+    await logSafetyEvent(db, {
+      userId: user.user.id,
+      dishId: null,
+      reason: 'Contains allergen: peanut',
+      action: 'blocked',
+      source: 'web',
+    });
+    const events = await listSafetyEvents(db, user.user.id);
+    expect(
+      events.filter((e) => e.reason === 'Contains allergen: peanut'),
+    ).toHaveLength(1);
+
+    // 4. POST /api/transcribe enforces auth and rejects unsupported MIME types
+    const unauth = await fetch(`${baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audio: 'a'.repeat(32), mimeType: 'audio/webm' }),
+    });
+    expect(unauth.status).toBe(401);
+
+    const badMime = await fetch(`${baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ audio: 'a'.repeat(32), mimeType: 'text/plain' }),
+    });
+    expect(badMime.status).toBe(400);
   });
 });
 

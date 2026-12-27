@@ -6,6 +6,8 @@ import type {
 } from '../../shared/types.ts';
 import type { DbExecutor } from '../db/client.ts';
 
+const SAFETY_DEDUPE_WINDOW_MS = 60 * 1000;
+
 export async function logSafetyEvent(
   db: DbExecutor,
   event: {
@@ -16,6 +18,48 @@ export async function logSafetyEvent(
     source: SafetyEventSource;
   },
 ): Promise<SafetyEvent> {
+  const sinceIso = new Date(Date.now() - SAFETY_DEDUPE_WINDOW_MS).toISOString();
+  const existing = await db.query<{
+    id: string;
+    user_id: string;
+    created_at: Date | string;
+    dish_id: string | null;
+    reason: string;
+    action: SafetyEventAction;
+    source: SafetyEventSource;
+  }>(
+    `SELECT id, user_id, created_at, dish_id, reason, action, source
+       FROM safety_events
+      WHERE user_id = $1
+        AND dish_id IS NOT DISTINCT FROM $2
+        AND action = $3
+        AND reason = $4
+        AND source = $5
+        AND created_at >= $6
+      ORDER BY created_at DESC
+      LIMIT 1`,
+    [
+      event.userId,
+      event.dishId,
+      event.action,
+      event.reason,
+      event.source,
+      sinceIso,
+    ],
+  );
+  if (existing.rows[0]) {
+    const row = existing.rows[0];
+    return {
+      id: row.id,
+      userId: row.user_id,
+      createdAt: new Date(row.created_at).toISOString(),
+      dishId: row.dish_id,
+      reason: row.reason,
+      action: row.action,
+      source: row.source,
+    };
+  }
+
   const id = `se-${crypto.randomUUID()}`;
   const res = await db.query<{
     id: string;
@@ -69,14 +113,23 @@ export async function listSafetyEvents(
     [userId, safeLimit],
   );
 
-  return res.rows.map((row) => ({
-    id: row.id,
-    userId: row.user_id,
-    createdAt: new Date(row.created_at).toISOString(),
-    dishId: row.dish_id,
-    dishName: row.dish_name,
-    reason: row.reason,
-    action: row.action,
-    source: row.source,
-  }));
+  // Collapse any pre-existing duplicate entries (same dish/action/reason/source)
+  const seen = new Set<string>();
+  const deduped: SafetyEvent[] = [];
+  for (const row of res.rows) {
+    const key = `${row.dish_id ?? ''}|${row.action}|${row.reason.trim().toLowerCase()}|${row.source}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push({
+      id: row.id,
+      userId: row.user_id,
+      createdAt: new Date(row.created_at).toISOString(),
+      dishId: row.dish_id,
+      dishName: row.dish_name,
+      reason: row.reason,
+      action: row.action,
+      source: row.source,
+    });
+  }
+  return deduped;
 }

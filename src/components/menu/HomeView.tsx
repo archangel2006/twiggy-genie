@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Search, SlidersHorizontal, X } from 'lucide-react';
+import { MessageSquare, Search, SlidersHorizontal, X } from 'lucide-react';
 import {
   CUISINES,
   DEFAULT_FILTERS,
@@ -127,15 +127,15 @@ export function HomeView({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 md:pt-10 md:pb-16">
-      {/* Clean heading: NO address, NO diet, NO budget, NO user name */}
+      {/* Menu heading and search */}
       <section className="max-w-3xl mx-auto text-center">
         <h1 className="font-display text-[clamp(2rem,4vw,3rem)] font-semibold tracking-tight leading-[1.12] text-[#1a1816] [text-wrap:balance]">
-          What are you craving today?
+          Menu
         </h1>
 
-        {/* Central search bar with filter icon on its right */}
-        <div className="mt-6 flex items-center gap-2.5 bg-white rounded-2xl p-2 soft-card-shadow">
-          <div className="flex-1 flex items-center gap-3 pl-3">
+        {/* Central search bar with filter and small chat button */}
+        <div className="mt-6 flex items-center gap-2 bg-white rounded-2xl p-2 soft-card-shadow">
+          <div className="flex-1 flex items-center gap-3 pl-3 min-w-0">
             <Search className="h-5 w-5 text-[#8c847c] shrink-0" />
             <input
               type="search"
@@ -143,14 +143,14 @@ export function HomeView({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search dishes, cuisines, or restaurants..."
               aria-label="Search dishes"
-              className="w-full h-11 bg-transparent text-sm sm:text-[15px] text-[#1a1816] placeholder-[#8c847c] focus:outline-none"
+              className="w-full h-11 bg-transparent text-sm sm:text-[15px] text-[#1a1816] placeholder-[#8c847c] focus:outline-none min-w-0"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                className="p-2 text-[#8c847c] hover:text-[#1a1816]"
+                className="p-2 text-[#8c847c] hover:text-[#1a1816] shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -173,19 +173,23 @@ export function HomeView({
               <span className="tabular-nums text-xs">({activeFilterCount})</span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={onOpenChat}
+            aria-label="Ask Genie in chat"
+            title="Ask Genie"
+            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#fdf1ef] hover:bg-[#fae2de] text-[#e2372a] flex items-center justify-center gap-1.5 text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <MessageSquare className="h-4 w-4" />
+            <span className="hidden sm:inline">Chat</span>
+          </button>
         </div>
 
         <p className="mt-3 text-xs text-[#66605a]">
           {hiddenBySafety > 0
             ? `${hiddenBySafety} dishes hidden for your safety preferences.`
-            : 'Showing dishes matching your preferences.'}{' '}
-          <button
-            type="button"
-            onClick={onOpenChat}
-            className="font-semibold text-[#e2372a] hover:underline"
-          >
-            Ask Genie instead
-          </button>
+            : 'Showing dishes matching your preferences.'}
         </p>
       </section>
 

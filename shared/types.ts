@@ -193,6 +193,23 @@ export interface ToolCallLog {
   call: string;
   result: string;
   status?: 'running' | 'done';
+  name?: string;
+  args?: Record<string, unknown>;
+  rawResult?: unknown;
+  isError?: boolean;
+}
+
+export interface OrderNotification {
+  id: string;
+  orderId: string;
+  restaurantName: string;
+  status: CanonicalOrderStatus;
+  statusLabel: string;
+  etaMinutes: number;
+  message: string;
+  timestamp: string;
+  read: boolean;
+  chatId?: string;
 }
 
 export interface ChatMessage {

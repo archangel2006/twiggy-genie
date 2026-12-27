@@ -83,6 +83,7 @@ All 10 tables enable PostgreSQL Row Level Security with zero public policies (ba
 | `POST /api/orders/:id/cancel` | Bearer | Cancel order in `PLACED` or `ACCEPTED` state |
 | `GET`, `POST /api/chats`; `GET`, `DELETE /api/chats/:id` | Bearer | User-isolated chat threads |
 | `POST /api/chat` | Bearer | Streaming SSE Genie turn (`503 GEMINI_KEY_MISSING` if key unset; rate-limited 30 / 1m per user/IP) |
+| `POST /api/transcribe` | Bearer | Server-side audio transcription endpoint (10 MB body limit; chat UI currently uses browser Web Speech API `en-IN`/`hi-IN`) |
 | `ALL /mcp` | Bearer | Remote Streamable HTTP MCP server (`401` if missing/invalid; per-request auth, no shared token map, not rate-limited) |
 
 Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, `list_orders`, `get_usual`. Tool input schemas and error codes are documented in [docs/AGENT.md](docs/AGENT.md).
@@ -101,7 +102,7 @@ Exact MCP tool names at `/mcp`: `search_restaurants`, `get_menu`, `add_to_cart`,
 | High-value orders | Total `> ₹2,000` requires `confirm_high_value: true` (`HIGH_VALUE_UNCONFIRMED`); checked before consuming the preview ID |
 | Budget | Explicit `max_total` blocks preview (`OVER_BUDGET`); profile `budget` returns `overBudgetBy` warning |
 | Prompt injections | 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); `restaurants.description` is never inserted by `seed.ts`, never stored in schema, never returned by API or MCP |
-| Profile changes | New diet/allergen conflicts block preview/place (`CART_BLOCKED`) and log `profile_changed`, `blocked`, or `removed` to `safety_events` |
+| Profile changes | New diet/allergen conflicts block preview/place (`CART_BLOCKED`) and log deduplicated entries (`profile_changed`, `blocked`, `removed`) to `safety_events` (viewed via the Profile Safety history pop-up) |
 | Session & concurrency | Browser stores bearer token in `localStorage` and clears it on logout or `401`; `/mcp` builds a per-request MCP handler closed over `auth.userRow` with no shared token map |
 | Rate limiting | Sliding-window in-memory limiter (`server/middleware/rateLimit.ts`) returns `429 RATE_LIMITED` + `Retry-After` on login and chat only |
 

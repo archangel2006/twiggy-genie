@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, LogOut, ShieldAlert } from 'lucide-react';
+import { Check, LogOut, ShieldAlert, X } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
   CITIES,
@@ -41,6 +41,7 @@ export function ProfileView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [safetyEvents, setSafetyEvents] = useState<SafetyEvent[]>([]);
   const [safetyReloadKey, setSafetyReloadKey] = useState(0);
+  const [safetyOpen, setSafetyOpen] = useState(false);
 
   const cityAreas = getAreasForCity(city);
   const selectedArea =
@@ -90,6 +91,15 @@ export function ProfileView({
       active = false;
     };
   }, [user, safetyReloadKey]);
+
+  useEffect(() => {
+    if (!safetyOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSafetyOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [safetyOpen]);
 
   const handleCityChange = (nextCity: CityName) => {
     setSavedNotice(false);
@@ -141,14 +151,28 @@ export function ProfileView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void onSignOut()}
-          className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-[#f2eee9] text-[#66605a] hover:text-[#1a1816] text-sm font-semibold inline-flex items-center gap-2 soft-card-shadow transition-colors self-start sm:self-auto whitespace-nowrap"
-        >
-          <LogOut className="h-4 w-4" />
-          <span>Sign out</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          <button
+            type="button"
+            onClick={() => setSafetyOpen(true)}
+            className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-[#fdf1ef] text-[#1a1816] hover:text-[#e2372a] text-sm font-semibold inline-flex items-center gap-2 soft-card-shadow transition-colors whitespace-nowrap"
+          >
+            <ShieldAlert className="h-4 w-4 text-[#e2372a]" />
+            <span>
+              Safety history
+              {safetyEvents.length > 0 ? ` (${safetyEvents.length})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void onSignOut()}
+            className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-[#f2eee9] text-[#66605a] hover:text-[#1a1816] text-sm font-semibold inline-flex items-center gap-2 soft-card-shadow transition-colors whitespace-nowrap"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>Sign out</span>
+          </button>
+        </div>
       </div>
 
       <form
@@ -372,59 +396,91 @@ export function ProfileView({
         </div>
       </form>
 
-      {/* Safety History */}
-      <section
-        aria-labelledby="safety-history-heading"
-        className="mt-8 bg-white rounded-3xl p-6 sm:p-8 soft-card-shadow"
-      >
-        <div className="flex items-start gap-3">
-          <div className="h-9 w-9 rounded-xl bg-[#fdf1ef] text-[#e2372a] flex items-center justify-center shrink-0">
-            <ShieldAlert className="h-4 w-4" />
-          </div>
-          <div>
-            <h2
-              id="safety-history-heading"
-              className="font-display text-lg font-semibold text-[#1a1816]"
-            >
-              Safety history
-            </h2>
-            <p className="mt-0.5 text-xs text-[#66605a]">
-              Allergen details are as listed by the restaurant.
-            </p>
+      {/* Safety History Modal Pop-up */}
+      {safetyOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#1a1816]/45 backdrop-blur-[2px]"
+          onClick={() => setSafetyOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="safety-history-heading"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl max-h-[82vh] bg-white rounded-3xl shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-6 py-5 border-b border-[#e8e2da] flex items-start justify-between gap-3 shrink-0">
+              <div className="flex items-start gap-3">
+                <div className="h-9 w-9 rounded-xl bg-[#fdf1ef] text-[#e2372a] flex items-center justify-center shrink-0">
+                  <ShieldAlert className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2
+                    id="safety-history-heading"
+                    className="font-display text-lg font-semibold text-[#1a1816]"
+                  >
+                    Safety history
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#66605a]">
+                    Allergen details are as listed by the restaurant.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSafetyOpen(false)}
+                aria-label="Close safety history"
+                className="h-9 w-9 rounded-lg flex items-center justify-center text-[#66605a] hover:bg-[#f8f6f3] transition-colors shrink-0"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-6 py-4">
+              {safetyEvents.length === 0 ? (
+                <p className="py-6 text-center text-sm text-[#8c847c]">
+                  No blocked items or restriction changes logged yet.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[#f2eee9]">
+                  {safetyEvents.map((event) => (
+                    <li
+                      key={event.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold text-[#1a1816]">
+                          {event.dishName || event.dishId || 'Profile update'}
+                        </span>{' '}
+                        <span className="text-[#66605a]">— {event.reason}</span>
+                      </div>
+                      <div className="text-[#8c847c] shrink-0 tabular-nums">
+                        {event.action.replace('_', ' ')} · {event.source} ·{' '}
+                        {new Date(event.createdAt).toLocaleString('en-IN', {
+                          day: 'numeric',
+                          month: 'short',
+                          hour: 'numeric',
+                          minute: '2-digit',
+                        })}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="px-6 py-4 border-t border-[#e8e2da] flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setSafetyOpen(false)}
+                className="min-h-[40px] px-5 rounded-xl bg-[#1a1816] hover:bg-[#322e2b] text-white text-sm font-semibold transition-colors"
+              >
+                Done
+              </button>
+            </div>
           </div>
         </div>
-
-        {safetyEvents.length === 0 ? (
-          <p className="mt-5 text-xs text-[#8c847c]">
-            No blocked items or restriction changes logged yet.
-          </p>
-        ) : (
-          <ul className="mt-5 divide-y divide-[#f2eee9]">
-            {safetyEvents.map((event) => (
-              <li
-                key={event.id}
-                className="py-3 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-xs"
-              >
-                <div className="min-w-0">
-                  <span className="font-semibold text-[#1a1816]">
-                    {event.dishName || event.dishId || 'Profile update'}
-                  </span>{' '}
-                  <span className="text-[#66605a]">— {event.reason}</span>
-                </div>
-                <div className="text-[#8c847c] shrink-0 tabular-nums">
-                  {event.action.replace('_', ' ')} · {event.source} ·{' '}
-                  {new Date(event.createdAt).toLocaleString('en-IN', {
-                    day: 'numeric',
-                    month: 'short',
-                    hour: 'numeric',
-                    minute: '2-digit',
-                  })}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      )}
     </div>
   );
 }

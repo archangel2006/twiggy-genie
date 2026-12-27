@@ -58,6 +58,17 @@ export async function saveChatMessages(
   return listChats();
 }
 
+export async function transcribeAudio(
+  audioBase64: string,
+  mimeType: string,
+): Promise<string> {
+  const res = await apiRequest<{ text: string }>('/api/transcribe', {
+    method: 'POST',
+    body: { audio: audioBase64, mimeType },
+  });
+  return (res.text ?? '').trim();
+}
+
 export async function* streamChat(params: {
   threadId?: string;
   message: string;

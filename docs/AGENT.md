@@ -59,11 +59,12 @@ You are Genie, Twiggy's food ordering assistant.
 ## 📡 SSE Streaming Events
 
 - **`POST /api/chat`** (fetch streaming with Bearer header, rate-limited 30/1m per user/IP): `tool_call`, `tool_result`, `text`, `text_reset` (clears partial streamed text before retry on cut-off), `cart`, `confirm`, `error`, `done`.
-- **`GET /api/orders/stream`**: emits `status` whenever an order's time-computed status changes (5s poll interval) plus `: heartbeat`. The web client appends status changes to the active chat thread in memory.
+- **`GET /api/orders/stream`**: emits `status` whenever an order's time-computed status changes (5s poll interval) plus `: heartbeat`. The web client pushes status changes to the header notification bell and updates a single status line (`live-<orderId>`) strictly inside the chat that placed that order.
 
 ## 🔁 Failure & Retry Handling
 
 - **Missing API key:** Returns HTTP `503 GEMINI_KEY_MISSING` before opening SSE (no rule-based fallback).
-- **Rate limits (`429` / `503`):** Retries up to 2 times (`600ms`, `1500ms`) only if no text was streamed yet, then emits `MODEL_RATE_LIMIT`.
+- **Rate limits & free-tier model fallback:** `@google/genai` hidden retries are disabled (`retries: { strategy: 'none' }`) so `429` quota exhaustion fails fast. The agent steps through `DEFAULT_FREE_TIER_MODELS` (`GEMINI_MODELS` override supported) with cooldown tracking and emits an amber `model:` trace row before switching models.
 - **Empty or cut-off stream:** Detected when SSE emits `error`, finishes without `interaction.completed`, returns a status other than `completed` / `requires_action`, or yields empty text with zero function calls. Emits `text_reset` if partial text was sent, retries **once** (`250ms` delay), and otherwise emits `MODEL_ERROR` with no `done` event.
-- **Telemetry:** Logs `[genie-turn]` JSON per turn with `chatId`, `model`, `tools`, `errors`, `latencyMs`, `inputTokens`, `outputTokens`, and per-step `timings` (returned in `done`).
+- **Telemetry:** Logs `[genie-turn]` JSON per turn (on both `ok` and `error`) with `chatId`, `model`, `status`, `tools`, `errors`, `latencyMs`, `inputTokens`, `outputTokens`, `slowestStep`, and per-step `timings`.
+- **Tool traces & dish cards:** Each `tool_result` trace includes bounded `args`, `rawResult`, and `isError` for expandable UI inspection. Chat replies attach at most 3 distinct dish cards matching the reply text.

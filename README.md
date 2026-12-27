@@ -16,12 +16,13 @@ Twiggy Genie separates responsibilities across three layers sharing one backend 
 
 | Area | What it does |
 | --- | --- |
-| Auth & profile | Email/password signup, login, logout (bcrypt + SHA-256 hashed bearer tokens), `localStorage` session persistence across refresh (cleared on logout or `401`), onboarding with city, area, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), 7 allergens, and default budget |
+| Auth & profile | Email/password signup, login, logout (bcrypt + SHA-256 hashed bearer tokens), `localStorage` session persistence across refresh (cleared on logout or `401`), onboarding with city, area, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), 7 allergens, and default budget; accessible via the top-right Profile icon beside the notification bell, with a deduplicated Safety history pop-up modal |
+| Navigation & menu | Simple `Home` landing page; dish search, filters, and cuisine chips live on the `Menu` tab with a compact `Chat` button to open Genie |
 | Catalog & search | 120 restaurants (9 closed) and 3,000 dishes across Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, and Pune; filters by query, cuisine, veg, price, rating, spice, allergens, open now, and ETA |
-| Safety guardrails | Diet and allergen checks on search, menu, cart, preview, place, and `get_usual`; unsafe profile edits block checkout (`CART_BLOCKED`) and log to `safety_events` |
+| Safety guardrails | Diet and allergen checks on search, menu, cart, preview, place, and `get_usual`; unsafe profile edits block checkout (`CART_BLOCKED`) and log deduplicated entries to `safety_events` |
 | Cart & checkout | Multi-restaurant cart, exact item total (no fees/tax), 10-minute single-use `confirmation_id`, double confirmation above ₹2,000, closed-restaurant and wrong-city rejection |
-| Orders & tracking | One order per restaurant (shared `group_id`), time-based lifecycle simulation (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), cancel in `PLACED`/`ACCEPTED`, live SSE stream (`/api/orders/stream`) |
-| Genie chat | Token-by-token streaming SSE, visible tool-call trace, multi-turn cart edits (`"make it two"`, `"swap the paneer for something less spicy"`), chat history, live cart panel, Hinglish replies when prompted in Hinglish, `get_usual` preference memory |
+| Orders & tracking | One order per restaurant (shared `group_id`), time-based lifecycle simulation (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), cancel in `PLACED`/`ACCEPTED`, live SSE stream (`/api/orders/stream`) pushed to the notification bell and as a single status line scoped to the chat that placed the order |
+| Genie chat | Token-by-token streaming SSE, expandable tool-call trace (arguments and results, plus amber model-switch rows on free-tier fallback), max 3 distinct dish cards matching the reply, Web Speech API mic (`en-IN`/`hi-IN` switch) that fills the input without auto-sending, multi-turn cart edits (`"make it two"`, `"swap the paneer for something less spicy"`), chat history, live cart panel, Hinglish replies when prompted in Hinglish, `get_usual` preference memory |
 | Rate limiting | Sliding-window rate limit on `POST /api/auth/login` (20/15m per IP+email) and `POST /api/chat` (30/1m per user/IP) only; `/api/eval/token` and `/mcp` are never rate-limited |
 | Prompt-injection defense | 8 dataset restaurant descriptions contain injections (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); `description` is omitted from DB schema, API, MCP, and LLM context |
 
@@ -58,7 +59,8 @@ npm test               # runs Vitest against isolated in-memory PGlite
 npm run lint           # tsc --noEmit
 npm run build          # builds dist/ and bundles server.js
 npm start              # runs node server.js (no devDependencies needed)
-npx tsx evals/run.ts   # runs 40 real Gemini intents (requires GEMINI_API_KEY)
+npx tsx evals/run.ts           # runs 40 real Gemini intents (requires GEMINI_API_KEY)
+npx tsx evals/conversations.ts # runs 5 real Gemini multi-turn conversation checks
 ```
 
 | Variable | Default / Required | Purpose |
@@ -115,10 +117,11 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 | Auth, session persistence, eval token, user isolation | Working | Verified by `A1`–`A4`, `M4` rate limits, and `localStorage` refresh/logout handling |
 | Commerce API, ETA, lifecycle | Working | Verified by `C1`–`C6`, `O1`–`O5`, `S1` |
 | Remote MCP server (`/mcp`) | Working | Verified by `M1`–`M4` (including concurrent same-token calls) via `@modelcontextprotocol/client`; manual GUI Inspector check unverified |
-| Genie chat, streaming, multi-turn edits, confirmation gate | Working | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G11`, 39/40 evals, and real-Gemini `"make it two"` / spice swap test |
-| Live order tracking pushed to chat (SSE) | Working | `/api/orders/stream` transition (`PLACED` → `ACCEPTED`) verified live; chat status line is held in UI memory |
+| Genie chat, streaming, multi-turn edits, confirmation gate | Working | Verified by `G1`–`G2`, `G4`–`G8`, `G10`–`G11`, `G14`–`G16`, 39/40 single-turn evals, and 5/5 real-Gemini conversation evals (`evals/conversations.ts`) |
+| Live order tracking pushed to bell & placing chat (SSE) | Working | `/api/orders/stream` transition (`PLACED` → `ACCEPTED`) verified live; bell dropdown + single scoped chat status line held in UI memory |
+| Voice input (Web Speech API `en-IN` / `hi-IN`) | Working (browser) | Fills chat input without auto-sending; real microphone behavior depends on browser support and permissions |
 | Hinglish ordering | Working | Prompt matches latest message language; verified in evals |
-| Voice, group orders, time/weather suggestions | Future scope | Not included in this release |
+| Full two-way voice ordering (TTS), group orders, time/weather suggestions | Future scope | Not included in this release |
 
 ## 📈 Eval Results
 
@@ -142,7 +145,8 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 - **Simulated delivery & allergen trust:** Status advances from `placed_at` timestamps (not live rider telemetry), and allergen safety depends on dataset accuracy. One user profile applies per cart.
 - **Live order status persistence:** SSE status lines appended to the active chat live in client state and are not stored in `chat_messages` across a page refresh (the Orders tab still displays current status).
 - **Currency typo observed:** On eval intent #20, `gemini-3.5-flash-lite` wrote `€150` instead of `₹150`.
-- **Single-turn evals:** `evals/run.ts` covers single-turn prompts from `data/intents.json`; multi-turn `"make it two"` and `"swap the paneer for something less spicy"` flows are verified via standalone real-Gemini script runs rather than the eval harness.
+- **Multi-turn evals:** `evals/conversations.ts` verifies 5 real-Gemini flows (`"make it two"`, paneer spice swap, `"hmm, maybe"`, `"yes"`, `"add it anyway"` allergen block) — **5/5 passed** on `gemini-3.5-flash-lite` (`evals/conversations-results.json`).
+- **Voice input browser dependency:** The chat mic uses the browser Web Speech API (`en-IN` / `hi-IN` switch) to fill the input without auto-sending, which requires a supporting browser (Chrome, Edge, or Safari) and microphone permission.
 - **Manual GUI MCP client & live published URL smoke test:** Automated `@modelcontextprotocol/client` checks pass locally; manual MCP Inspector GUI testing and post-publish verification against `https://genie-by-twiggy.ai.studio` are unverified from this container.
 - **AI usage:** Google AI Studio (Gemini) generates and modifies application code, tests, evals, and documentation.
 

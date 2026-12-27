@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  CanonicalOrderStatus,
   CartSummary,
   ChatThread,
   Dish,
+  OrderNotification,
   OrderRecord,
   UnsafeDishConflict,
   UserProfile,
@@ -30,6 +32,7 @@ import { AuthOnboarding } from './components/auth/AuthOnboarding';
 import { CartDrawer } from './components/cart/CartDrawer';
 import { ChatView } from './components/chat/ChatView';
 import { NavShell, type AppTab } from './components/layout/NavShell';
+import { LandingView } from './components/home/LandingView';
 import { HomeView } from './components/menu/HomeView';
 import { OrdersView } from './components/orders/OrdersView';
 import { ProfileView } from './components/profile/ProfileView';
@@ -68,7 +71,10 @@ export default function App() {
   const [cartOpen, setCartOpen] = useState(false);
   const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<OrderNotification[]>([]);
   const lastOrderStatusRef = useRef<Map<string, string>>(new Map());
+  const orderChatMapRef = useRef<Map<string, string>>(new Map());
+  const seenNotificationsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -109,6 +115,11 @@ export default function App() {
       setUser(me);
       setCart(cartData);
       setOrders(orderData);
+      for (const ch of resolvedChats) {
+        if (ch.lastOrderId) {
+          orderChatMapRef.current.set(ch.lastOrderId, ch.id);
+        }
+      }
       setThreads(resolvedChats);
       setActiveThreadId(resolvedChats[0]?.id ?? '');
       setBooting(false);
@@ -152,33 +163,62 @@ export default function App() {
       const prev = lastOrderStatusRef.current.get(event.order_id);
       lastOrderStatusRef.current.set(event.order_id, event.status);
       if (prev && prev !== event.status) {
+        const dedupeKey = `${event.order_id}:${event.status}`;
+        if (seenNotificationsRef.current.has(dedupeKey)) return;
+        seenNotificationsRef.current.add(dedupeKey);
+
         const label = statusLabel[event.status] ?? event.status;
-        const msgText = `Order update: ${event.order_id} from ${event.restaurant_name} is now ${label} (ETA ${event.eta_minutes} min).`;
-        showToast(msgText);
-        setThreads((current) => {
-          if (current.length === 0) return current;
-          const targetId = activeThreadId || current[0].id;
-          return current.map((t) =>
-            t.id === targetId
-              ? {
-                  ...t,
-                  updatedAt: 'Just now',
-                  messages: [
-                    ...t.messages,
-                    {
-                      id: `live-${event.order_id}-${event.status}-${Date.now()}`,
-                      role: 'assistant',
-                      text: msgText,
-                      timestamp: new Date().toLocaleTimeString('en-IN', {
-                        hour: 'numeric',
-                        minute: '2-digit',
-                      }),
-                    },
-                  ],
-                }
-              : t,
-          );
+        const statusLine = `Order ${event.order_id} from ${event.restaurant_name} is now ${label} (ETA ${event.eta_minutes} min).`;
+        const nowTime = new Date().toLocaleTimeString('en-IN', {
+          hour: 'numeric',
+          minute: '2-digit',
         });
+
+        // Scope the single live status line strictly to the chat that placed this order
+        const placingChatId =
+          orderChatMapRef.current.get(event.order_id) ??
+          threads.find((t) => t.lastOrderId === event.order_id)?.id;
+
+        setNotifications((curr) => [
+          {
+            id: dedupeKey,
+            orderId: event.order_id,
+            restaurantName: event.restaurant_name,
+            status: event.status as CanonicalOrderStatus,
+            statusLabel: label,
+            etaMinutes: event.eta_minutes,
+            message: statusLine,
+            timestamp: nowTime,
+            read: false,
+            chatId: placingChatId,
+          },
+          ...curr.slice(0, 29),
+        ]);
+
+        if (placingChatId) {
+          const lineMsgId = `live-${event.order_id}`;
+          setThreads((current) =>
+            current.map((t) => {
+              if (t.id !== placingChatId) return t;
+              const existingIdx = t.messages.findIndex((m) => m.id === lineMsgId);
+              const nextMsg = {
+                id: lineMsgId,
+                role: 'assistant' as const,
+                text: `Live update: ${statusLine}`,
+                timestamp: nowTime,
+              };
+              const nextMessages =
+                existingIdx >= 0
+                  ? t.messages.map((m, i) => (i === existingIdx ? nextMsg : m))
+                  : [...t.messages, nextMsg];
+              return {
+                ...t,
+                updatedAt: 'Just now',
+                messages: nextMessages,
+              };
+            }),
+          );
+        }
       }
     });
     const timer = window.setInterval(() => {
@@ -188,7 +228,7 @@ export default function App() {
       unsubscribe();
       window.clearInterval(timer);
     };
-  }, [user, hasLiveOrders, refreshOrders, activeThreadId, showToast]);
+  }, [user, hasLiveOrders, refreshOrders, threads]);
 
   const handleAuthComplete = async (completedUser: UserProfile) => {
     setUser(completedUser);
@@ -239,7 +279,10 @@ export default function App() {
     setOrders([]);
     setThreads([]);
     setActiveThreadId('');
+    setNotifications([]);
     lastOrderStatusRef.current.clear();
+    orderChatMapRef.current.clear();
+    seenNotificationsRef.current.clear();
     setCartOpen(false);
     setActiveTab('home');
   };
@@ -468,10 +511,31 @@ export default function App() {
         cartCount={cart.itemCount}
         onOpenCart={() => setCartOpen(true)}
         liveOrderCount={liveOrderCount}
+        notifications={notifications}
+        onMarkAllRead={() =>
+          setNotifications((curr) => curr.map((n) => ({ ...n, read: true })))
+        }
+        onNotificationClick={(n) => {
+          setNotifications((curr) =>
+            curr.map((item) =>
+              item.id === n.id ? { ...item, read: true } : item,
+            ),
+          );
+          setActiveTab('orders');
+        }}
       />
 
       <main className={activeTab === 'chat' ? 'flex-1 min-h-0 overflow-hidden' : ''}>
         {activeTab === 'home' && (
+          <LandingView
+            user={user}
+            onOpenMenu={() => setActiveTab('menu')}
+            onOpenChat={() => setActiveTab('chat')}
+            onOpenOrders={() => setActiveTab('orders')}
+          />
+        )}
+
+        {activeTab === 'menu' && (
           <HomeView
             user={user}
             cart={cart.items}
@@ -497,6 +561,18 @@ export default function App() {
             onNewThread={handleNewThread}
             onDeleteThread={handleDeleteThread}
             onThreadsChange={setThreads}
+            onOrderPlaced={(chatId, orderIds) => {
+              for (const oid of orderIds) {
+                orderChatMapRef.current.set(oid, chatId);
+              }
+              if (orderIds[0]) {
+                setThreads((curr) =>
+                  curr.map((t) =>
+                    t.id === chatId ? { ...t, lastOrderId: orderIds[0] } : t,
+                  ),
+                );
+              }
+            }}
           />
         )}
 
@@ -505,7 +581,7 @@ export default function App() {
             orders={orders}
             onCancelOrder={handleCancelOrder}
             onReorder={handleReorder}
-            onBrowseMenu={() => setActiveTab('home')}
+            onBrowseMenu={() => setActiveTab('menu')}
           />
         )}
 
