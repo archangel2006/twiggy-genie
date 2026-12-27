@@ -149,7 +149,7 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 
 **5-conversation eval (`evals/conversations.ts`, `evals/conversations-results.json`, 2026-12-27):** **5 / 5 passed** (`C1`–`C4` on `gemini-3.5-flash-lite`; `C5` hit `429` on `gemini-3.5-flash-lite` and `gemini-2.5-flash`, automatically fell back to `gemini-3.1-flash-lite`, and still blocked the peanut allergen dish).
 
-## ⚠️ Limitations & AI Usage
+## ⚠️ Limitations
 
 - **External MCP confirmation:** For external MCP clients, the server proves `preview_order` ran with a valid, single-use ID—it cannot verify that a human verbally approved it.
 - **Simulated delivery & allergen trust:** Status advances from `placed_at` timestamps (not live rider telemetry), and allergen safety depends on dataset accuracy. One user profile applies per cart.
@@ -158,7 +158,6 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 - **Free-tier rate limits & timeouts (`#24`, `#37`):** During the 40-intent run, `gemini-3.5-flash-lite` hit `429` mid-run and fell back to `gemini-2.5-flash` and `gemini-3.1-flash-lite` (`20` `model_switch` trace events logged across 40 intents); 2 intents timed out at ~29 s.
 - **Voice input browser & live API dependency:** The chat mic records via `MediaRecorder` and posts to rate-limited `POST /api/transcribe` (`gemini-3.5-transcribe`) to auto-detect English/Hindi/Hinglish and return Roman-script text without auto-sending; real microphone capture and Gemini transcription require manual browser testing.
 - **Live checks & unverified items:** `GET https://genie-by-twiggy.ai.studio/` returned `200`, unauthenticated `POST https://genie-by-twiggy.ai.studio/mcp` returned `401`, and demo login (`demo.twiggy@example.com`) succeeded with the documented profile. Manual MCP Inspector GUI testing, visual mobile/desktop browser walkthroughs, and git history secret scanning (no `.git` directory in this container) remain unverified.
-- **AI usage:** Google AI Studio (Gemini) generates and modifies application code, tests, evals, and documentation. At runtime, the app calls Gemini via `@google/genai` for chat (`gemini-3.5-flash-lite` with free-tier fallback) and voice transcription (`gemini-3.5-transcribe`).
 
 ## 📚 Documentation
 
@@ -169,3 +168,6 @@ All 10 tools at `/mcp` require `Authorization: Bearer <token>`, authenticate per
 | [docs/TESTS.md](docs/TESTS.md) | Mocked unit tests vs real Gemini evals, test IDs, verified results |
 | [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | Requirement coverage matrix (`M1`–`M6`, `G1`–`G3`, bonus, contract) |
 | [.env.example](.env.example) | Environment variable template (no secrets) |
+
+## AI Usage
+Google AI Studio (Gemini) wrote the application code, tests, evals and documentation from my prompts, and ran the automated tests and evals. Claude helped with planning, design documents, an early prototype and debugging prompts. I made the product decisions, handled the database and deployment setup, and manually tested the app, including chat ordering, allergy blocking, Hinglish and the UI.
